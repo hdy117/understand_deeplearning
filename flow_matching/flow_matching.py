@@ -5,7 +5,42 @@ logger = get_logger()
 import math
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 from config import FlowMatchingModelConfig, DEVICE, IMG_SIZE
+
+# Parameters introduced by classifier-free guidance.  Checkpoints trained
+# before CFG do not contain them, and only those may stay at their fresh
+# initialization when such a checkpoint is loaded.
+CFG_ONLY_PARAMETERS = {"null_label_embedding"}
+
+# How the time/class condition reaches the transformer stack:
+#   ada_ln_zero -- per-layer scale/shift/gate via AdaLN-Zero (DiT style)
+#   token_inject -- condition added once to the token stream; blocks are plain
+CONDITIONING_MODES = {"ada_ln_zero", "token_inject"}
+
+
+def load_flow_state_dict(
+    flow_net: "FlowMatching",
+    state_dict: dict,
+    *,
+    source: str,
+) -> None:
+    """Load Flow weights while tolerating the CFG-only null embedding."""
+    missing, unexpected = flow_net.load_state_dict(state_dict, strict=False)
+    missing_cfg = [
+        key for key in missing if key.split(".")[0] in CFG_ONLY_PARAMETERS
+    ]
+    other_missing = [key for key in missing if key not in missing_cfg]
+    if other_missing or unexpected:
+        raise RuntimeError(
+            f"cannot load {source}: missing={other_missing}, "
+            f"unexpected={unexpected}"
+        )
+    if missing_cfg:
+        logger.info(
+            f"{source} predates classifier-free guidance; "
+            "null_label_embedding starts from the uniform class mixture"
+        )
 
 
 class Img2Tokens(nn.Module):
@@ -113,6 +148,126 @@ class SinusoidalPositionEmbedding(nn.Module):
 
     def forward(self) -> torch.Tensor:
         return self.embedding
+
+
+class TwoDimensionalSinusoidalPositionEmbedding(nn.Module):
+    """Fixed row/column sinusoidal coordinates for a square token grid."""
+
+    def __init__(
+        self,
+        num_positions: int,
+        embedding_dim: int,
+        *,
+        max_period: float = 10_000.0,
+    ):
+        super().__init__()
+        grid_size = math.isqrt(num_positions)
+        if grid_size * grid_size != num_positions:
+            raise ValueError(
+                "2D positional embedding requires a square token grid, got "
+                f"num_positions={num_positions}"
+            )
+        if embedding_dim <= 0 or embedding_dim % 4 != 0:
+            raise ValueError(
+                "2D positional embedding requires embedding_dim divisible by 4"
+            )
+        if max_period <= 0:
+            raise ValueError("max_period must be positive")
+
+        axis_dim = embedding_dim // 2
+        positions = torch.arange(grid_size, dtype=torch.float32)[:, None]
+        div_term = torch.exp(
+            torch.arange(0, axis_dim, 2, dtype=torch.float32)
+            * (-math.log(max_period) / axis_dim)
+        )
+        axis_embedding = torch.empty(grid_size, axis_dim)
+        axis_embedding[:, 0::2] = torch.sin(positions * div_term)
+        axis_embedding[:, 1::2] = torch.cos(positions * div_term)
+
+        row_embedding = axis_embedding[:, None, :].expand(
+            grid_size, grid_size, axis_dim
+        )
+        column_embedding = axis_embedding[None, :, :].expand(
+            grid_size, grid_size, axis_dim
+        )
+        embedding = torch.cat((row_embedding, column_embedding), dim=-1)
+        self.grid_size = grid_size
+        self.register_buffer(
+            "embedding",
+            embedding.reshape(1, num_positions, embedding_dim),
+            persistent=False,
+        )
+
+    def forward(self) -> torch.Tensor:
+        return self.embedding
+
+
+class PlainTransformerBlock(nn.Module):
+    """Transformer block with ordinary affine LayerNorm and no condition path.
+
+    This is the control for AdaLN-Zero.  The condition (time + class) still
+    exists and still drives the network -- it is added to the token stream
+    once, before the stack, instead of modulating every layer.  That keeps
+    classifier-free guidance fully functional while removing the per-layer
+    scale/shift/gate mechanism, so the comparison isolates *how* the condition
+    enters rather than *whether* it exists.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        nhead: int,
+        dim_feedforward: int,
+        *,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        # elementwise_affine=True: this block has no external scale/shift, so
+        # the norm must carry its own learned affine parameters.
+        self.norm1 = nn.LayerNorm(d_model, eps=1e-6)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=d_model,
+            num_heads=nhead,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.norm2 = nn.LayerNorm(d_model, eps=1e-6)
+        self.mlp = nn.Sequential(
+            nn.Linear(d_model, dim_feedforward),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim_feedforward, d_model),
+        )
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        condition: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply one unconditioned attention/MLP block with a token injection.
+
+        Args:
+            hidden: Token features with shape ``[batch, n_token, d_model]``.
+            condition: One global vector per batch item, shape
+                ``[batch, d_model]``.  Added to every token before the norms.
+        """
+        if hidden.ndim != 3:
+            raise ValueError(f"hidden must have rank 3, got {hidden.shape}")
+        if condition.shape != (hidden.shape[0], hidden.shape[2]):
+            raise ValueError(
+                "condition must have shape "
+                f"[{hidden.shape[0]}, {hidden.shape[2]}], got {condition.shape}"
+            )
+
+        hidden = hidden + condition[:, None, :]
+        attention_output, _ = self.attn(
+            self.norm1(hidden),
+            self.norm1(hidden),
+            self.norm1(hidden),
+            need_weights=False,
+        )
+        hidden = hidden + attention_output
+        return hidden + self.mlp(self.norm2(hidden))
 
 
 class AdaLNZeroTransformerBlock(nn.Module):
@@ -229,6 +384,10 @@ class FlowMatching(nn.Module):
         )  # total steps for flow matching
         self.n_head: int = model_config.n_head  # head for transformers
         self.conditioning: str = model_config.conditioning
+        self.position_embedding_type: str = model_config.position_embedding
+        self.input_adapter_type: str = model_config.input_adapter
+        self.output_adapter_type: str = model_config.output_adapter
+        self.gradient_checkpointing: bool = model_config.gradient_checkpointing
 
         logger.info(
             f"self.d_model:{self.d_model}, self.n_layer:{self.n_layer}, "
@@ -256,10 +415,26 @@ class FlowMatching(nn.Module):
             raise RuntimeError(
                 f"d_model={self.d_model} must be divisible by n_head={self.n_head}"
             )
-        if self.conditioning != "ada_ln_zero":
+        if self.conditioning not in CONDITIONING_MODES:
             raise RuntimeError(
-                "this FlowMatching implementation expects "
-                "conditioning='ada_ln_zero'"
+                f"conditioning must be one of {sorted(CONDITIONING_MODES)}, "
+                f"got {self.conditioning!r}"
+            )
+        if self.position_embedding_type not in {"1d", "2d"}:
+            raise RuntimeError(
+                "position_embedding must be either '1d' or '2d', got "
+                f"{self.position_embedding_type!r}"
+            )
+        if self.input_adapter_type not in {"linear", "conv2d", "conv_concat"}:
+            raise RuntimeError(
+                "input_adapter must be one of 'linear', 'conv2d', or "
+                "'conv_concat', got "
+                f"{self.input_adapter_type!r}"
+            )
+        if self.output_adapter_type not in {"linear", "conv2d"}:
+            raise RuntimeError(
+                "output_adapter must be either 'linear' or 'conv2d', got "
+                f"{self.output_adapter_type!r}"
             )
 
         # calculate
@@ -267,14 +442,62 @@ class FlowMatching(nn.Module):
         logger.info(f"self.one_step:{self.one_step}")
 
         # Project the VAE token width to the Transformer hidden dimension.
-        self.input_proj = nn.Linear(self.latent_channels, self.d_model)
-        # The fixed sinusoidal coordinates make attention aware of token order.
-        self.position_embed = SinusoidalPositionEmbedding(
-            num_positions=self.num_tokens,
-            embedding_dim=self.d_model,
+        # The convolutional adapter preserves the raw latent channels and
+        # adds local 3x3 spatial features before flattening into tokens.
+        if self.input_adapter_type == "linear":
+            self.input_proj = nn.Linear(self.latent_channels, self.d_model)
+            self.local_conv = None
+        elif self.input_adapter_type == "conv2d":
+            grid_size = math.isqrt(self.num_tokens)
+            if grid_size * grid_size != self.num_tokens:
+                raise RuntimeError(
+                    "conv2d requires num_tokens to form a square latent grid, "
+                    f"got {self.num_tokens}"
+                )
+            self.input_proj = None
+            self.local_conv = nn.Conv2d(
+                self.latent_channels,
+                self.d_model,
+                kernel_size=3,
+                padding=1,
+            )
+        else:
+            if self.d_model <= self.latent_channels:
+                raise RuntimeError(
+                    "conv_concat requires d_model > latent_channels so the "
+                    "local branch has positive width"
+                )
+            grid_size = math.isqrt(self.num_tokens)
+            if grid_size * grid_size != self.num_tokens:
+                raise RuntimeError(
+                    "conv_concat requires num_tokens to form a square latent "
+                    f"grid, got {self.num_tokens}"
+                )
+            self.input_proj = None
+            self.local_conv = nn.Conv2d(
+                self.latent_channels,
+                self.d_model - self.latent_channels,
+                kernel_size=3,
+                padding=1,
+            )
+        # Fixed coordinates make attention aware of latent-token location.
+        position_embedding_cls = (
+            TwoDimensionalSinusoidalPositionEmbedding
+            if self.position_embedding_type == "2d"
+            else SinusoidalPositionEmbedding
+        )
+        self.position_embed = position_embedding_cls(
+            num_positions=self.num_tokens, embedding_dim=self.d_model
         )
         self.time_embed = TimestepEmbedding(self.d_model)
         self.label_embed = nn.Linear(self.category_num, self.d_model)
+        # Classifier-free guidance needs a learned "no class" condition.  Its
+        # initialization is the embedding of the uniform class mixture, which
+        # is the natural unconditional prior: label_embed(1/K * ones).
+        uniform_label = torch.full((1, self.category_num), 1.0 / self.category_num)
+        self.null_label_embedding = nn.Parameter(
+            self.label_embed(uniform_label).squeeze(0).detach().clone()
+        )
         self.condition_mlp = nn.Sequential(
             nn.Linear(2 * self.d_model, self.d_model),
             nn.SiLU(),
@@ -283,23 +506,53 @@ class FlowMatching(nn.Module):
 
         # Every block receives the same global time/class embedding but learns
         # its own scale, shift, and residual gates through AdaLN-Zero.
-        self.flow_matching = nn.ModuleList(
-            [
-                AdaLNZeroTransformerBlock(
-                    d_model=self.d_model,
-                    nhead=self.n_head,
-                    dim_feedforward=4 * self.d_model,
-                )
-                for _ in range(self.n_layer)
-            ]
-        )
+        # token_inject replaces those blocks with plain ones and folds the
+        # condition into the token stream once, before the stack.
+        if self.conditioning == "ada_ln_zero":
+            self.flow_matching = nn.ModuleList(
+                [
+                    AdaLNZeroTransformerBlock(
+                        d_model=self.d_model,
+                        nhead=self.n_head,
+                        dim_feedforward=4 * self.d_model,
+                    )
+                    for _ in range(self.n_layer)
+                ]
+            )
+        else:
+            self.flow_matching = nn.ModuleList(
+                [
+                    PlainTransformerBlock(
+                        d_model=self.d_model,
+                        nhead=self.n_head,
+                        dim_feedforward=4 * self.d_model,
+                    )
+                    for _ in range(self.n_layer)
+                ]
+            )
 
-        # The public flow interface stays in VAE latent space.
-        self.output_proj = nn.Sequential(
-            nn.Linear(self.d_model, self.d_model),
-            nn.GELU(),
-            nn.Linear(self.d_model, self.latent_channels),
-        )
+        # The public flow interface stays in VAE latent space.  The spatial
+        # output adapter lets the final velocity projection mix neighboring
+        # latent positions before returning to the token layout.
+        if self.output_adapter_type == "linear":
+            self.output_proj = nn.Sequential(
+                nn.Linear(self.d_model, self.d_model),
+                nn.GELU(),
+                nn.Linear(self.d_model, self.latent_channels),
+            )
+        else:
+            grid_size = math.isqrt(self.num_tokens)
+            if grid_size * grid_size != self.num_tokens:
+                raise RuntimeError(
+                    "output_adapter=conv2d requires num_tokens to form a square "
+                    f"latent grid, got {self.num_tokens}"
+                )
+            self.output_proj = nn.Conv2d(
+                self.d_model,
+                self.latent_channels,
+                kernel_size=3,
+                padding=1,
+            )
         self.to(device)
 
     def forward(
@@ -371,9 +624,18 @@ class FlowMatching(nn.Module):
             logger.error(err)
             raise ValueError(err)
         is_binary = torch.logical_or(label_batch == 0.0, label_batch == 1.0).all()
-        is_single_class = torch.eq(label_batch.sum(dim=1), 1.0).all()
-        if not is_binary or not is_single_class:
-            err = "label_batch rows must each contain exactly one one-hot class."
+        row_sums = label_batch.sum(dim=1)
+        # A row is either a one-hot class vector or the all-zero null condition
+        # used by classifier-free guidance.
+        is_valid_row = torch.logical_or(
+            torch.eq(row_sums, 1.0),
+            torch.eq(row_sums, 0.0),
+        ).all()
+        if not is_binary or not is_valid_row:
+            err = (
+                "label_batch rows must each be one-hot or the all-zero null "
+                "condition."
+            )
             logger.error(err)
             raise ValueError(err)
 
@@ -386,18 +648,131 @@ class FlowMatching(nn.Module):
             logger.error(err)
             raise ValueError(err)
 
-        hidden = self.input_proj(xt) + self.position_embed()
+        if self.input_adapter_type == "linear":
+            hidden = self.input_proj(xt)
+        elif self.input_adapter_type == "conv2d":
+            grid_size = math.isqrt(self.num_tokens)
+            spatial = xt.transpose(1, 2).reshape(
+                xt.shape[0],
+                self.latent_channels,
+                grid_size,
+                grid_size,
+            )
+            hidden = self.local_conv(spatial)
+            hidden = hidden.flatten(start_dim=2).transpose(1, 2)
+        else:
+            grid_size = math.isqrt(self.num_tokens)
+            spatial = xt.transpose(1, 2).reshape(
+                xt.shape[0],
+                self.latent_channels,
+                grid_size,
+                grid_size,
+            )
+            local_features = self.local_conv(spatial)
+            hidden = torch.cat((spatial, local_features), dim=1)
+            hidden = hidden.flatten(start_dim=2).transpose(1, 2)
+        hidden = hidden + self.position_embed()
+        # Rows that are all zeros select the learned null condition.  Keeping
+        # this inside forward() means the null path trains with the same
+        # network, which is exactly what classifier-free guidance needs.
+        label_embedding = self.label_embed(label_batch)
+        null_mask = label_batch.sum(dim=-1) == 0.0
+        label_embedding = torch.where(
+            null_mask[:, None],
+            self.null_label_embedding[None, :],
+            label_embedding,
+        )
         condition = self.condition_mlp(
             torch.cat(
-                (self.time_embed(time), self.label_embed(label_batch)),
+                (self.time_embed(time), label_embedding),
                 dim=-1,
             )
         )
-        for block in self.flow_matching:
-            hidden = block(hidden, condition)
-        pred_velocity = self.output_proj(hidden)
+        if self.conditioning == "token_inject":
+            # Re-inject the global condition at every layer, broadcast over
+            # the token axis.  Re-injecting (rather than adding it once before
+            # the stack) keeps the signal from being washed out over 12 layers
+            # of attention and MLP, which would conflate "no AdaLN" with
+            # "condition diluted by depth".
+            for block in self.flow_matching:
+                if self.gradient_checkpointing and self.training:
+                    hidden = checkpoint(
+                        block,
+                        hidden,
+                        condition,
+                        use_reentrant=False,
+                    )
+                else:
+                    hidden = block(hidden, condition)
+        else:
+            for block in self.flow_matching:
+                if self.gradient_checkpointing and self.training:
+                    hidden = checkpoint(
+                        block,
+                        hidden,
+                        condition,
+                        use_reentrant=False,
+                    )
+                else:
+                    hidden = block(hidden, condition)
+        if self.output_adapter_type == "linear":
+            pred_velocity = self.output_proj(hidden)
+        else:
+            grid_size = math.isqrt(self.num_tokens)
+            hidden_spatial = hidden.transpose(1, 2).reshape(
+                xt.shape[0],
+                self.d_model,
+                grid_size,
+                grid_size,
+            )
+            pred_velocity = self.output_proj(hidden_spatial)
+            pred_velocity = pred_velocity.flatten(start_dim=2).transpose(1, 2)
 
         return pred_velocity
+
+    def forward_with_guidance(
+        self,
+        xt: torch.Tensor,
+        T: torch.Tensor,
+        label_batch: torch.Tensor,
+        guidance_scale: float,
+    ) -> torch.Tensor:
+        """Return a classifier-free guided velocity field.
+
+        The guided field extrapolates away from the unconditional prediction:
+
+        $$v_{cfg} = v_{uncond} + w (v_{cond} - v_{uncond})$$
+
+        ``guidance_scale == 1.0`` is exactly the ordinary conditional field and
+        ``guidance_scale == 0.0`` the unconditional one.  Values above one
+        sharpen the class-conditional structure at the cost of diversity.
+
+        Args:
+            xt: latent tokens [batch, n_token, latent_channels]
+            T: continuous time [batch, 1]
+            label_batch: one-hot class labels [batch, category_num]
+            guidance_scale: guidance weight w
+
+        Returns:
+            torch.Tensor: guided velocity [batch, n_token, latent_channels]
+        """
+        if guidance_scale < 0.0:
+            raise ValueError(
+                f"guidance_scale must be non-negative, got {guidance_scale}"
+            )
+        if guidance_scale == 1.0:
+            return self.forward(xt, T, label_batch)
+
+        # Batch the conditional and null passes into one forward so attention
+        # kernels process a single larger tensor instead of two small ones.
+        null_labels = torch.zeros_like(label_batch)
+        velocity = self.forward(
+            torch.cat((xt, xt), dim=0),
+            torch.cat((T, T), dim=0),
+            torch.cat((label_batch, null_labels), dim=0),
+        )
+        cond_velocity, null_velocity = velocity.chunk(2, dim=0)
+        return null_velocity + guidance_scale * (cond_velocity - null_velocity)
 
     def get_xt_and_xt_dot(
         self, x0: torch.Tensor, x1: torch.Tensor, T: torch.Tensor

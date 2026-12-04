@@ -7,6 +7,7 @@ import torch
 from config import (
     FlowMatchingModelConfig,
     IMG_SIZE,
+    LATENT_CHANNELS,
     LATENT_SIZE,
     LATENT_TOKEN_COUNT,
     VAEConfig,
@@ -35,9 +36,9 @@ class LatentShapeTests(unittest.TestCase):
         self.assertEqual(IMG_SIZE, 32)
         self.assertEqual(LATENT_SIZE, 8)
         self.assertEqual(LATENT_TOKEN_COUNT, 64)
-        self.assertEqual(model.latent_channels, 32)
-        self.assertEqual(tuple(encoded_parameters.shape), (1, 64, 8, 8))
-        self.assertEqual(tuple(mean.shape), (1, 32, 8, 8))
+        self.assertEqual(model.latent_channels, 6)
+        self.assertEqual(tuple(encoded_parameters.shape), (1, 12, 8, 8))
+        self.assertEqual(tuple(mean.shape), (1, LATENT_CHANNELS, 8, 8))
         self.assertEqual(
             tuple(tokens.shape),
             (1, FlowMatchingModelConfig().num_tokens, model.latent_channels),
@@ -114,6 +115,24 @@ class LatentShapeTests(unittest.TestCase):
             tensor_reconstruction,
         )
 
+    def test_encode_tokens_can_use_posterior_samples(self) -> None:
+        model = VAE(
+            VAEConfig(latent_channels=8, downsample_factor=4),
+            image_size=32,
+        ).eval()
+        images = torch.rand(2, 3, 32, 32)
+
+        with torch.inference_mode():
+            torch.manual_seed(7)
+            deterministic_tokens = model.encode_tokens(images)
+            torch.manual_seed(7)
+            sampled_tokens = model.encode_tokens(images, sample_latent=True)
+
+        self.assertEqual(tuple(deterministic_tokens.shape), (2, 64, 8))
+        self.assertEqual(tuple(sampled_tokens.shape), (2, 64, 8))
+        self.assertTrue(torch.isfinite(sampled_tokens).all())
+        self.assertFalse(torch.equal(deterministic_tokens, sampled_tokens))
+
     def test_flow_matching_accepts_256_latent_tokens(self) -> None:
         config = FlowMatchingModelConfig(num_tokens=256)
         model = FlowMatching(config, device="cpu").eval()
@@ -125,6 +144,111 @@ class LatentShapeTests(unittest.TestCase):
             velocity = model(xt, time, labels)
 
         self.assertEqual(tuple(velocity.shape), tuple(xt.shape))
+
+    def test_flow_matching_supports_2d_position_embedding(self) -> None:
+        config = FlowMatchingModelConfig(
+            d_model=32,
+            n_head=4,
+            num_tokens=64,
+            position_embedding="2d",
+        )
+        model = FlowMatching(config, device="cpu").eval()
+        xt = torch.randn(2, config.num_tokens, config.latent_channels)
+        time = torch.rand(2, 1)
+        labels = torch.eye(config.category_num)[:2]
+
+        with torch.inference_mode():
+            velocity = model(xt, time, labels)
+
+        self.assertEqual(tuple(model.position_embed.embedding.shape), (1, 64, 32))
+        self.assertEqual(tuple(velocity.shape), tuple(xt.shape))
+
+    def test_flow_matching_supports_conv_concat_input_adapter(self) -> None:
+        config = FlowMatchingModelConfig(
+            d_model=32,
+            latent_channels=4,
+            num_tokens=64,
+            n_head=4,
+            input_adapter="conv_concat",
+            position_embedding="2d",
+        )
+        model = FlowMatching(config, device="cpu").eval()
+        xt = torch.randn(2, config.num_tokens, config.latent_channels)
+        time = torch.rand(2, 1)
+        labels = torch.eye(config.category_num)[:2]
+
+        with torch.inference_mode():
+            velocity = model(xt, time, labels)
+
+        self.assertEqual(tuple(model.local_conv.weight.shape), (28, 4, 3, 3))
+        self.assertEqual(tuple(velocity.shape), tuple(xt.shape))
+
+    def test_flow_matching_supports_conv2d_input_adapter(self) -> None:
+        config = FlowMatchingModelConfig(
+            d_model=32,
+            latent_channels=4,
+            num_tokens=64,
+            n_head=4,
+            input_adapter="conv2d",
+            position_embedding="2d",
+        )
+        model = FlowMatching(config, device="cpu").eval()
+        xt = torch.randn(2, config.num_tokens, config.latent_channels)
+        time = torch.rand(2, 1)
+        labels = torch.eye(config.category_num)[:2]
+
+        with torch.inference_mode():
+            velocity = model(xt, time, labels)
+
+        self.assertEqual(tuple(model.local_conv.weight.shape), (32, 4, 3, 3))
+        self.assertEqual(tuple(velocity.shape), tuple(xt.shape))
+
+    def test_flow_matching_supports_conv2d_output_adapter(self) -> None:
+        config = FlowMatchingModelConfig(
+            d_model=32,
+            latent_channels=4,
+            num_tokens=64,
+            n_head=4,
+            input_adapter="conv_concat",
+            output_adapter="conv2d",
+            position_embedding="2d",
+        )
+        model = FlowMatching(config, device="cpu").eval()
+        xt = torch.randn(2, config.num_tokens, config.latent_channels)
+        time = torch.rand(2, 1)
+        labels = torch.eye(config.category_num)[:2]
+
+        with torch.inference_mode():
+            velocity = model(xt, time, labels)
+
+        self.assertEqual(tuple(model.output_proj.weight.shape), (4, 32, 3, 3))
+        self.assertEqual(tuple(velocity.shape), tuple(xt.shape))
+
+    def test_flow_matching_supports_gradient_checkpointing(self) -> None:
+        config = FlowMatchingModelConfig(
+            d_model=32,
+            latent_channels=4,
+            num_tokens=64,
+            n_head=4,
+            n_layer=2,
+            position_embedding="2d",
+            gradient_checkpointing=True,
+        )
+        model = FlowMatching(config, device="cpu").train()
+        xt = torch.randn(2, config.num_tokens, config.latent_channels)
+        time = torch.rand(2, 1)
+        labels = torch.eye(config.category_num)[:2]
+
+        velocity = model(xt, time, labels)
+        velocity.square().mean().backward()
+
+        self.assertEqual(tuple(velocity.shape), tuple(xt.shape))
+        self.assertTrue(
+            all(
+                parameter.grad is None or torch.isfinite(parameter.grad).all()
+                for parameter in model.parameters()
+            )
+        )
 
     def test_structural_loss_is_zero_for_identical_images(self) -> None:
         images = torch.rand(2, 3, 64, 64)

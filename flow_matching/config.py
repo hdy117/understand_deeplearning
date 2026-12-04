@@ -26,7 +26,7 @@ if (
 ):
     raise ValueError("IMG_SIZE must be divisible by VAE_DOWNSAMPLE_FACTOR")
 LATENT_SIZE: int = IMG_SIZE // VAE_DOWNSAMPLE_FACTOR
-LATENT_CHANNELS: int = 32
+LATENT_CHANNELS: int = 6
 LATENT_TOKEN_COUNT: int = LATENT_SIZE * LATENT_SIZE
 SAMPLES_PER_CLASS: int = 10
 if SAMPLES_PER_CLASS <= 0:
@@ -43,6 +43,29 @@ class FlowMatchingTrainConfig:
     img_size: int = IMG_SIZE
     num_workers: int = 16
     seed: int = 42
+    # Older experiments used the deterministic posterior mean.  New latent
+    # generative runs can opt into posterior samples so Flow sees the same
+    # coordinate distribution that the VAE decoder was trained on.
+    sample_latent: bool = False
+    # Keep the VAE latent coordinate system unchanged when false.  New runs
+    # default to the raw posterior-sample coordinate system; normalization is
+    # available as an explicit ablation switch.
+    use_latent_normalization: bool = False
+    decoder_loss_weight: float = 0.0
+    # Optional exponential moving average of the Flow weights.  Zero disables
+    # EMA; values close to one produce a slower, smoother sampling model.
+    ema_decay: float = 0.0
+    # Classifier-free guidance: probability of replacing a batch's class labels
+    # with the learned null condition during training.  Zero keeps the original
+    # purely conditional objective.
+    null_label_prob: float = 0.0
+    # Sampling-time guidance weight w in
+    #   v = v_uncond + w * (v_cond - v_uncond).
+    # 1.0 is plain conditional sampling.
+    guidance_scale: float = 1.0
+    # scheduler.step() is called once per epoch, so these values are epochs.
+    scheduler_t0_epochs: int = 40
+    scheduler_t_mult: int = 1
     output_dir: str = field(
         default_factory=lambda: str(
             Path(__file__).parent
@@ -111,6 +134,14 @@ class FlowMatchingModelConfig:
     n_layer: int = 6
     n_head: int = 8
     conditioning: str = "ada_ln_zero"
+    # "ada_ln_zero" (DiT style, per-layer modulation) or "token_inject"
+    # (condition added to the token stream at every layer, plain blocks).
+    # The two modes differ in how the condition enters, not whether it exists,
+    # so classifier-free guidance works in both.
+    position_embedding: str = "1d"
+    input_adapter: str = "linear"
+    output_adapter: str = "linear"
+    gradient_checkpointing: bool = False
     total_steps: int = 100
     sampling_seed: int = 42
     category_num: int = DataConfig.category_num
@@ -202,6 +233,7 @@ class VAETrainConfig:
     seed: int = 42
     amp: bool = True
     kl_weight: float = 1e-4
+    reconstruction_loss: str = "mse"
     l1_weight: float = 0.0
     ssim_weight: float = 0.1
     lpips_weight: float = 0.1
@@ -212,6 +244,7 @@ class VAETrainConfig:
         )
     )
     sample_count: int = 16
+    preview_per_class: int = 10
 
 
 @dataclass
