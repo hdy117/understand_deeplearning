@@ -1,8 +1,8 @@
 """A convolutional VAE whose latent grid can feed a token Transformer.
 
 Image tensors use ``float32`` values in ``[0, 1]`` and NCHW layout.  The
-default image size is 32x32, the spatial compression is 8x, and the default
-latent width is 32 channels.  Setting ``latent_channels=None`` retains every
+default image size is 32x32, the spatial compression is 4x, and the default
+latent width is 6 channels.  Setting ``latent_channels=None`` retains every
 channel from the final encoder stage by splitting its 256 outputs directly
 into Gaussian mean and log-variance.
 """
@@ -271,10 +271,23 @@ class VAE(nn.Module):
         reconstruction = self.decode(latent)
         return reconstruction, mean, logvar, latent
 
-    def encode_tokens(self, images: torch.Tensor) -> torch.Tensor:
-        """Return deterministic latent tokens as ``[B, S, C]``."""
-        mean, _ = self.encode(images)
-        return mean.flatten(start_dim=2).transpose(1, 2)
+    def encode_tokens(
+        self,
+        images: torch.Tensor,
+        *,
+        sample_latent: bool = False,
+    ) -> torch.Tensor:
+        """Return latent tokens as ``[B, S, C]``.
+
+        ``sample_latent=False`` preserves the deterministic posterior-mean
+        path used by reconstruction and older checkpoints.  Generative models
+        should pass ``sample_latent=True`` so that their training distribution
+        matches the sampled latent consumed by the VAE decoder during VAE
+        training.
+        """
+        mean, logvar = self.encode(images)
+        latent = self.reparameterize(mean, logvar) if sample_latent else mean
+        return latent.flatten(start_dim=2).transpose(1, 2)
 
     def decode_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
         """Decode ``[B, S, C]`` flow-matching tokens into images."""
@@ -336,6 +349,7 @@ def vae_loss(
     logvar: torch.Tensor,
     *,
     kl_weight: float,
+    reconstruction_loss_type: str = "mse",
     l1_weight: float = 0.0,
     ssim_weight: float = 0.0,
     lpips_weight: float = 0.0,
@@ -344,6 +358,11 @@ def vae_loss(
     """Return total and component losses for one reconstruction batch."""
     if kl_weight < 0:
         raise ValueError("kl_weight must be non-negative")
+    if reconstruction_loss_type not in {"mse", "mae"}:
+        raise ValueError(
+            "reconstruction_loss_type must be 'mse' or 'mae', got "
+            f"{reconstruction_loss_type!r}"
+        )
     if l1_weight < 0 or ssim_weight < 0 or lpips_weight < 0:
         raise ValueError("reconstruction loss weights must be non-negative")
     if lpips_weight > 0 and lpips_distance is None:
@@ -352,7 +371,10 @@ def vae_loss(
         raise ValueError("lpips_distance must be a scalar tensor")
 
     mse_loss = F.mse_loss(reconstruction, target)
-    reconstruction_loss = mse_loss
+    mae_loss = F.l1_loss(reconstruction, target)
+    reconstruction_loss = (
+        mse_loss if reconstruction_loss_type == "mse" else mae_loss
+    )
     if l1_weight:
         reconstruction_loss = reconstruction_loss + l1_weight * F.l1_loss(
             reconstruction,

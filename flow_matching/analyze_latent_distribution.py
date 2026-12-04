@@ -163,6 +163,10 @@ class LatentDistributionAnalyzer:
             map_location=self.device,
             weights_only=False,
         )
+        # New latent-generative runs train on the same posterior samples that
+        # the VAE decoder consumes.  Older checkpoints omit this field and
+        # retain the deterministic posterior-mean behavior.
+        self.sample_latent = bool(checkpoint.get("sample_latent", False))
         if "fm_model_config" not in checkpoint:
             raise ValueError(
                 "latent diagnostics only support Transformer Flow checkpoints "
@@ -245,16 +249,16 @@ class LatentDistributionAnalyzer:
         )
 
     def _encode_paths(self, paths: Iterable[Path]) -> torch.Tensor:
-        """读取一批真实图片，并取 VAE posterior mean 作为 latent。
-
-        这里使用 ``encode_tokens``，与训练 Flow 时的代码保持一致；不使用
-        VAE posterior sampling，避免比较结果额外混入 VAE 随机噪声。
-        """
+        """读取真实图片，并使用与 Flow 训练一致的 latent 坐标。"""
         images = torch.stack(
             [read_image(str(path)).float().div(255.0) for path in paths]
         ).to(self.device)
         with torch.inference_mode():
-            return self.vae.encode_tokens(images)
+            latents = self.vae.encode_tokens(
+                images,
+                sample_latent=self.sample_latent,
+            )
+            return latents
 
     def _encode_paths_batched(self, paths: list[Path]) -> torch.Tensor:
         """分批编码，避免一次性把一个类别的全部图片放进显存。"""

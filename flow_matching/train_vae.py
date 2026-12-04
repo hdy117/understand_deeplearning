@@ -13,7 +13,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from torchvision.utils import make_grid, save_image
 
-from config import FMConfig
+from config import DataConfig, FMConfig
 from dataset import ImgDataset
 from utils import get_logger, set_seed
 from vae import LPIPSLoss, VAE, VAELossResult, vae_loss
@@ -165,6 +165,7 @@ class VAETrainer:
             output.mean,
             output.logvar,
             kl_weight=self.cfg.vae_train_cfg.kl_weight,
+            reconstruction_loss_type=self.cfg.vae_train_cfg.reconstruction_loss,
             l1_weight=self.cfg.vae_train_cfg.l1_weight,
             ssim_weight=self.cfg.vae_train_cfg.ssim_weight,
             lpips_weight=self.cfg.vae_train_cfg.lpips_weight,
@@ -223,25 +224,38 @@ class VAETrainer:
     def evaluate(
         self,
     ) -> tuple[LossMetrics, torch.Tensor, torch.Tensor]:
-        """Evaluate the validation loader and retain its first batch."""
+        """Evaluate metrics and retain a balanced posterior-sample preview."""
         # inference_mode 关闭 autograd，并禁止参数更新；上方装饰器负责整个验证过程。
         self.model.eval()
         loss_sum = reconstruction_sum = mse_sum = 0.0
         ssim_sum = lpips_sum = kl_sum = 0.0
         batches: int = 0
-        images: torch.Tensor | None = None
-        reconstructions: torch.Tensor | None = None
-        for batch, _ in self.test_loader:
+        preview_images_by_class: dict[int, list[torch.Tensor]] = {}
+        preview_reconstructions_by_class: dict[int, list[torch.Tensor]] = {}
+        for batch, labels in self.test_loader:
             batch = batch.to(self.device, non_blocking=True)
 
             # 验证使用 posterior mean，避免每次采样导致 loss 和重建图随机抖动。
             output = self.forward(batch, sample_latent=False)
             loss_terms = self._compute_loss_terms(batch, output)
 
-            # 只保留第一个验证 batch 的 Tensor 到 CPU，作为图片对比的固定样本。
-            if images is None:
-                images = batch.detach().cpu()
-                reconstructions = output.reconstruction.detach().float().cpu()
+            # Metrics use posterior mean for stable epoch-to-epoch values.
+            # The saved preview uses posterior samples, matching VAE training.
+            sampled_latent = self.model.reparameterize(
+                output.mean.float(), output.logvar.float()
+            )
+            sampled_reconstruction = self.model.decode(sampled_latent)
+            class_indices = labels.argmax(dim=1).tolist()
+            for index, class_index in enumerate(class_indices):
+                image_bucket = preview_images_by_class.setdefault(class_index, [])
+                reconstruction_bucket = preview_reconstructions_by_class.setdefault(
+                    class_index, []
+                )
+                if len(image_bucket) < self.cfg.vae_train_cfg.preview_per_class:
+                    image_bucket.append(batch[index].detach().cpu())
+                    reconstruction_bucket.append(
+                        sampled_reconstruction[index].detach().float().cpu()
+                    )
             loss_sum += loss_terms.total.detach().item()
             reconstruction_sum += loss_terms.reconstruction.detach().item()
             mse_sum += loss_terms.mse.detach().item()
@@ -249,8 +263,36 @@ class VAETrainer:
             lpips_sum += loss_terms.lpips.detach().item()
             kl_sum += loss_terms.kl.detach().item()
             batches += 1
-        if not batches or images is None or reconstructions is None:
+        if not batches:
             raise RuntimeError("validation loader produced no batches")
+
+        preview_count = self.cfg.vae_train_cfg.preview_per_class
+        class_indices = sorted(preview_images_by_class)
+        expected_classes = self.cfg.data_cfg.category_num
+        if len(class_indices) != expected_classes:
+            raise RuntimeError(
+                "validation preview did not contain every category: "
+                f"found {class_indices}"
+            )
+        if any(
+            len(preview_images_by_class[class_index]) < preview_count
+            for class_index in class_indices
+        ):
+            raise RuntimeError(
+                f"validation preview needs {preview_count} images per category"
+            )
+        images = torch.cat(
+            [
+                torch.stack(preview_images_by_class[class_index])
+                for class_index in class_indices
+            ]
+        )
+        reconstructions = torch.cat(
+            [
+                torch.stack(preview_reconstructions_by_class[class_index])
+                for class_index in class_indices
+            ]
+        )
 
         # 这里是 batch 均值的均值；验证尾批较小时，不等价于按样本数加权平均。
         metrics = LossMetrics(
@@ -309,6 +351,7 @@ class VAETrainer:
                 "image_size": self.cfg.train_cfg.img_size,
                 "reconstruction_weights": {
                     "kl": self.cfg.vae_train_cfg.kl_weight,
+                    "reconstruction_loss": self.cfg.vae_train_cfg.reconstruction_loss,
                     "l1": self.cfg.vae_train_cfg.l1_weight,
                     "ssim": self.cfg.vae_train_cfg.ssim_weight,
                     "lpips": self.cfg.vae_train_cfg.lpips_weight,
@@ -328,13 +371,13 @@ class VAETrainer:
     def save_images(
         self, images: torch.Tensor, reconstructions: torch.Tensor, path: Path
     ) -> None:
-        """Save originals above their reconstructions."""
-        # 上半排是原图，下半排是重建图；最多每行放 8 张，便于人工对比细节。
+        """Save balanced originals above posterior-sample reconstructions."""
+        # Each row contains ten examples from one category.
         count = min(len(images), len(reconstructions))
         if count:
             grid = make_grid(
                 torch.cat((images[:count], reconstructions[:count])),
-                nrow=max(1, min(count, 8)),
+                nrow=max(1, min(count, 10)),
                 padding=2,
             )
             save_image(grid, path)
@@ -349,7 +392,8 @@ class VAETrainer:
         logger.info(f"latent_size:{self.model.latent_size}")
         logger.info(f"parameters:{parameters}")
         logger.info(
-            f"loss_weights: mse=1.0, l1={self.cfg.vae_train_cfg.l1_weight}, "
+            f"loss_weights: {self.cfg.vae_train_cfg.reconstruction_loss}=1.0, "
+            f"l1={self.cfg.vae_train_cfg.l1_weight}, "
             f"ssim={self.cfg.vae_train_cfg.ssim_weight}, "
             f"lpips={self.cfg.vae_train_cfg.lpips_weight}, "
             f"kl={self.cfg.vae_train_cfg.kl_weight}"
@@ -392,10 +436,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="override VAETrainConfig.epochs for this run",
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="override VAETrainConfig.batch_size for this run",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
         help="override the checkpoint and sample output directory",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help=(
+            "override DataConfig.data_dir; the directory must contain train/ "
+            "and test/ splits"
+        ),
     )
     parser.add_argument(
         "--downsample-factor",
@@ -411,6 +470,14 @@ def build_parser() -> argparse.ArgumentParser:
             "explicit VAE latent channel count; omit it to preserve every "
             "channel produced by the final encoder stage"
         ),
+    )
+    parser.add_argument(
+        "--hidden-channels",
+        type=int,
+        nargs=4,
+        default=None,
+        metavar=("C1", "C2", "C3", "C4"),
+        help="override the four encoder/decoder backbone channel widths",
     )
     parser.add_argument(
         "--l1-weight",
@@ -430,6 +497,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="add LPIPS reconstruction loss with this weight",
     )
+    parser.add_argument(
+        "--kl-weight",
+        type=float,
+        default=None,
+        help="weight the Gaussian posterior KL term",
+    )
+    parser.add_argument(
+        "--reconstruction-loss",
+        choices=("mse", "mae"),
+        default=None,
+        help="primary pixel reconstruction loss; default is mse",
+    )
     return parser
 
 
@@ -442,14 +521,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.epochs <= 0:
             raise ValueError("--epochs must be positive")
         cfg.vae_train_cfg.epochs = args.epochs
+    if args.batch_size is not None:
+        if args.batch_size <= 0:
+            raise ValueError("--batch-size must be positive")
+        cfg.vae_train_cfg.batch_size = args.batch_size
     if args.output_dir is not None:
         cfg.vae_train_cfg.output_dir = str(args.output_dir)
+    if args.data_dir is not None:
+        cfg.data_cfg = DataConfig(data_dir=str(args.data_dir))
     if args.downsample_factor is not None:
         cfg.vae_cfg.downsample_factor = args.downsample_factor
     if args.latent_channels is not None:
         if args.latent_channels <= 0:
             raise ValueError("--latent-channels must be positive")
         cfg.vae_cfg.latent_channels = args.latent_channels
+    if args.hidden_channels is not None:
+        if any(channel <= 0 for channel in args.hidden_channels):
+            raise ValueError("--hidden-channels values must be positive")
+        cfg.vae_cfg.hidden_channels = tuple(args.hidden_channels)
     if args.l1_weight is not None:
         if args.l1_weight < 0:
             raise ValueError("--l1-weight must be non-negative")
@@ -462,6 +551,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.lpips_weight < 0:
             raise ValueError("--lpips-weight must be non-negative")
         cfg.vae_train_cfg.lpips_weight = args.lpips_weight
+    if args.kl_weight is not None:
+        if args.kl_weight < 0:
+            raise ValueError("--kl-weight must be non-negative")
+        cfg.vae_train_cfg.kl_weight = args.kl_weight
+    if args.reconstruction_loss is not None:
+        cfg.vae_train_cfg.reconstruction_loss = args.reconstruction_loss
     return VAETrainer(cfg).run(args.resume)
 
 
