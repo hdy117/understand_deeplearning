@@ -60,14 +60,19 @@ flowchart LR
 |---|---|---:|---:|---|
 | `Img2Tokens` | [`flow_matching.py`](./flow_matching.py#L11) | `[B,3,32,32] -> [B,16,64]` | 是 | 把原始图像切成 token；当前 Flow Matching 主路径未使用 |
 | `input_proj` | [`flow_matching.py`](./flow_matching.py) | `[B,S,32] -> [B,S,128]` | 是 | 把 VAE latent 投到 Transformer 宽度 |
+| `local_conv` (`input_adapter=conv_concat`) | [`flow_matching.py`](./flow_matching.py) | `[B,4,8,8] -> [B,28,8,8]` | 是 | 在 token 化前混合相邻 latent 空间位置 |
 | `time_embed` | [`flow_matching.py`](./flow_matching.py#L56) | `[B] -> [B,128]` | 部分可训练 | 用固定频率构造时间特征，再由 MLP 变换 |
 | `label_embed` | [`flow_matching.py`](./flow_matching.py) | `[B,10] -> [B,128]` | 是 | 把 one-hot 类别投到同一条件空间 |
 | `condition_mlp` | [`flow_matching.py`](./flow_matching.py) | `[B,256] -> [B,128]` | 是 | 学习时间与类别条件的交互 |
 | `flow_matching` | [`flow_matching.py`](./flow_matching.py) | `[B,S,128] -> [B,S,128]` | 是 | 6 层、8 头的 AdaLN-Zero token blocks |
-| `output_proj` | [`flow_matching.py`](./flow_matching.py) | `[B,S,128] -> [B,S,32]` | 是 | 把隐表示投回 latent velocity |
+| `output_proj` | [`flow_matching.py`](./flow_matching.py) | `[B,S,128] -> [B,S,32]` | 是 | 把隐表示投回 latent velocity；可选 `Conv2d` 空间投影 |
 | `get_xt_and_xt_dot()` | [`flow_matching.py`](./flow_matching.py) | `(x0,x1,t) -> (xt,x1-x0)` | 无参数 | 构造直线插值路径和训练目标 |
 
 `Img2Tokens` 和 Flow Matching 主路径的关系需要特别说明。`Img2Tokens` 用 `stride=8`、`kernel_size=8` 的卷积把每个 $8\times8$ RGB patch 映射成一个 64 维 token，但 `FlowMatching.forward()` 并没有调用它。当前训练入口先从冻结 VAE 得到每 token 32 维的 latent，再把 `latent_channels=32` 投影到 `d_model=128`。因此，`Img2Tokens` 是文件里保留的像素 tokenization 组件，不是当前速度场的实际输入层。
+
+对 latent4 实验，`input_adapter` 还可以设为 `conv_concat`。这条路径把每个 $x_t$ 从 `[B,64,4]` 还原为 `[B,4,8,8]`，用 `Conv2d(4,28,3,padding=1)` 提取局部特征，再与原始 4 个 channel 拼接成 `[B,32,8,8]`，最后展平为 `[B,64,32]` 送入 Transformer。它只改变输入适配器，velocity 输出仍是 `[B,64,4]`；训练和采样的每个时间点都使用同一个 adapter。
+
+`output_adapter="conv2d"` 时，Transformer hidden 会从 `[B,64,32]` 还原为 `[B,32,8,8]`，经过 `Conv2d(32,4,3,padding=1)` 后再展平为 `[B,64,4]` velocity。这样输入和输出两侧都保留 latent 网格，线性输出头则继续作为可复现的基线。
 
 ### 3.2 前向计算公式
 
@@ -88,6 +93,22 @@ $$
 - $\mathbf{u}(t)\in\mathbb{R}^{128}$ 是时间嵌入。
 - $\mathbf{e}(y)\in\mathbb{R}^{128}$ 是类别嵌入。
 - 全局条件 $\mathbf{c}(t,y)$ 不直接加到 token 上，而是进入每个 block 的 AdaLN。
+
+当 `input_adapter="conv_concat"` 时，输入投影公式替换为局部卷积分支：
+
+$$
+\mathbf{H}^{(0)}
+=
+\operatorname{flatten}\left(
+\operatorname{concat}\left[
+\mathbf{x}_t,
+\operatorname{Conv}_{3\times3}(\mathbf{x}_t)
+\right]
+\right)
++\mathbf{P},
+$$
+
+其中卷积分支产生 $d_{\mathrm{model}}-C=28$ 个 channel，原始 $C=4$ 个 channel 直接保留。这样 positional embedding 仍然提供绝对空间坐标，而 convolution 提供相邻 token 的内容依赖。
 
 接着，将 $S$ 个 token 组成的矩阵送入 6 个 AdaLN-Zero block：
 
@@ -226,7 +247,7 @@ $$
 
 ### 6.1 一维位置编码提供了什么
 
-`VAE.encode_tokens()` 按行优先顺序把 `[B,32,H,W]` flatten 成 `[B,S,32]`。`SinusoidalPositionEmbedding` 根据 `FlowMatchingModelConfig.num_tokens` 生成固定位置向量，并在进入 Transformer 前加到 token 表征上。这样，内容相同但位置不同的 token 不再拥有完全相同的输入。
+`VAE.encode_tokens()` 按行优先顺序把 `[B,C,H,W]` flatten 成 `[B,S,C]`。`FlowMatchingModelConfig.position_embedding` 默认使用 `1d` 的固定 sinusoidal position；对于方形 latent grid，也可以设为 `2d`，把 row 和 column 的 sinusoidal features 各占一半后拼接。位置向量在进入 Transformer 前加到 token 表征上，因此内容相同但位置不同的 token 不再拥有完全相同的输入。
 
 当前编码仍是按行优先编号的一维序列位置，并没有显式告诉模型 `(row, col)` 两个坐标。默认 32×32 图像按 4 倍压缩得到 8×8 spatial latent，对应 64 个 token。如果继续降低空间压缩倍率，token 数会按网格边长平方增长，因此训练入口保留 BF16 autocast 和可配置 batch size。
 
@@ -291,7 +312,7 @@ v_\theta(\mathbf{x}_t,t,y)
 \right].
 $$
 
-训练脚本使用 `F.mse_loss`，默认会把 batch、token 和 channel 上的所有元素取平均。训练路径可以概括为：
+训练脚本使用 `F.mse_loss`，默认会把 batch、token 和 channel 上的所有元素取平均。标准训练路径可以概括为：
 
 ```mermaid
 sequenceDiagram
@@ -310,7 +331,41 @@ sequenceDiagram
     Opt-->>Flow: update trainable parameters
 ```
 
-需要看清两条边界。第一，先由 `VAE.encode_tokens()` 得到 posterior mean，而不是 posterior sample；再做 channel 标准化，Flow Matching 才会见到 $x_1$。第二，Flow Matching 网络不计算 loss，也不拥有 optimizer；这些都由 [`train_flow_matching.py`](./train_flow_matching.py) 组织。
+当前还支持一个可选的 **decoder-aware loss**。它不改变 Flow Matching 的直线路径，也不更新 VAE 参数；VAE decoder 只是一个冻结的、可微的观测器，用来告诉 Flow 当前预测的终点是否真的能还原输入图像。对当前时间点 $(\mathbf{x}_t,t)$ 和预测速度 $\hat{\mathbf v}_\theta$，先做一阶终点估计：
+
+$$
+\hat{\mathbf{x}}_1
+=
+\mathbf{x}_t+(1-t)\hat{\mathbf v}_\theta(\mathbf{x}_t,t,y).
+$$
+
+然后把 Flow 的标准化 latent 坐标还原到 VAE 坐标，经冻结 decoder 解码：
+
+$$
+\mathcal L_{\mathrm{decoder}}
+=
+\operatorname{MSE}
+\left(
+\operatorname{VAE\_decoder}(\hat{\mathbf{x}}_1),
+\mathbf{x}_{\mathrm{image}}
+\right).
+$$
+
+最终目标是：
+
+$$
+\mathcal L
+=
+\mathcal L_{\mathrm{velocity}}
++
+\lambda_{\mathrm{decoder}}\mathcal L_{\mathrm{decoder}}.
+$$
+
+`decoder_loss_weight=0` 时退化为原来的 velocity-only 训练；本轮实验使用 $\lambda_{\mathrm{decoder}}=50$，因为单个 batch 上 decoder MSE 约为 $0.03$，而 velocity MSE 约为 $1.5$。这个权重让两项处于相近的数值量级。训练日志会分别记录 total、velocity 和 decoder 三个 loss，最佳 checkpoint 仍按 total loss 保存。
+
+实现上，`vae.parameters()` 全部设为 `requires_grad=False`，所以反向传播只经过 decoder 的输入回到 Flow 的 predicted endpoint；VAE 本身保持 frozen。这样 decoder-aware loss 约束的是“Flow 生成的 latent 落在 decoder 能解释的区域”，而不是重新训练 VAE。
+
+需要看清两条边界。第一，Flow 的 latent 坐标必须和 VAE decoder 的训练坐标一致：旧实验默认由 `VAE.encode_tokens()` 得到 posterior mean；latent-generative 实验使用 `sample_latent=True` 得到 posterior sample，然后再做 channel 标准化。第二，Flow Matching 网络不计算 loss，也不拥有 optimizer；这些都由 [`train_flow_matching.py`](./train_flow_matching.py) 组织。
 
 ### 8.1 当前训练循环的一个细节
 
@@ -389,4 +444,4 @@ $$
 
 [`pixel_ddpm.py`](./pixel_ddpm.py) 与 [`train_pixel_ddpm.py`](./train_pixel_ddpm.py) 复用同一个 Pixel Conv U-Net backbone，在 `[B,3,32,32]` 图像坐标上执行 1000-step ε-prediction DDPM。它不经过 VAE，训练目标是预测加噪图像中的标准噪声，采样则执行 1000-step ancestral reverse process。模型参数量与 Pixel Flow 相同，约 617 万。
 
-Pixel DDPM 从旧 200-epoch epoch checkpoint 恢复到 400 epochs 后，best noise MSE 从 `0.03099425` 降到 `0.03066244`。复现最佳结果时应读取 `pixel_ddpm_best.pt`，若要继续训练则读取第 400 轮完整状态 `pixel_ddpm_epoch.pt`。完整比较和实现取舍见 [当前实验报告](./flow_matching_current_experiment_report.md)。
+Pixel DDPM 从旧 200-epoch epoch checkpoint 恢复到 400 epochs 后，best noise MSE 从 `0.03099425` 降到 `0.03066244`。旧实验产物已经清理，完整比较和实现取舍保留在 [实验总结](./experiment_report_2026-11-26.md)。

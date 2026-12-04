@@ -11,7 +11,7 @@ $$
 
 其中 $E$ 是 VAE encoder，$D$ 是 VAE decoder。生成图变软，可能来自三个不同位置：VAE 没有把细节写进 latent，Flow 没有覆盖真实 latent 分布，或者生成的 latent 已经离开 decoder 熟悉的区域。要分清这三种情况，必须同时看 latent 的边缘统计、联合结构和 decoder round-trip。
 
-本文先用理论把这条链路走一遍，再读取本项目的诊断产物。当前实验数据来自 CIFAR-10、32×32 RGB、ds4 VAE、32 个 latent channels 和 8×8 latent grid；对应的完整实验报告是 [`flow_matching_current_experiment_report.md`](./flow_matching_current_experiment_report.md)。
+本文先用理论把这条链路走一遍，再读取本项目的诊断产物。当前实验数据来自 CIFAR-10、32×32 RGB、ds4 VAE、32 个 latent channels 和 8×8 latent grid；对应的完整实验报告是 [`experiment_report_2026-11-26.md`](./experiment_report_2026-11-26.md)。
 
 ## 1. Flow Matching 到底在 latent space 里学什么
 
@@ -32,6 +32,55 @@ Flow Matching 另外采样一个高斯源点：
 $$
 x_0\sim\mathcal{N}(0,I).
 $$
+
+这里的记号需要展开理解。当前每个样本的 latent 形状是 $64\times32$，展平后是 2048 维向量，因此严格写法是：
+
+$$
+\operatorname{vec}(x_0)
+\sim
+\mathcal{N}(0,I_{2048}).
+$$
+
+它等价于每个 element 独立采样：
+
+$$
+x_{0,j}\sim\mathcal{N}(0,1),
+\qquad
+\operatorname{Cov}(x_{0,i},x_{0,j})=0\quad(i\ne j).
+$$
+
+所以，$x_0\sim\mathcal{N}(0,I)$ 不是说整个 tensor 的数值只有一个标准 Gaussian，也不是说 tensor 的长度服从 $\mathcal{N}(0,1)$；它表示**整个展平后的 tensor 是一次 2048 维标准多元 Gaussian 采样**。代码中的
+
+```python
+x0 = torch.randn_like(x1)
+```
+
+正是对每个 batch、token 和 channel element 独立采样。向量长度则满足：
+
+$$
+\|x_0\|_2^2\sim\chi^2_{2048},
+\qquad
+\mathbb{E}[\|x_0\|_2]\approx\sqrt{2048}.
+$$
+
+换一种更直接的说法：**是的，每个 element 都是一次独立的 $\mathcal{N}(0,1)$ 抽样**。例如，如果 `x1.shape == [2, 3]`，那么 `torch.randn_like(x1)` 会得到 6 个相互独立的随机数：
+
+```text
+x0[0, 0] ~ N(0, 1)    x0[0, 1] ~ N(0, 1)    x0[0, 2] ~ N(0, 1)
+x0[1, 0] ~ N(0, 1)    x0[1, 1] ~ N(0, 1)    x0[1, 2] ~ N(0, 1)
+```
+
+在当前实验中，`[B,64,32]` 的每个 batch item 都包含一个 2048 维向量，因此可以同时用下面两句话描述同一件事：
+
+| 观察层级 | 数学表达 | 直观含义 |
+|---|---|---|
+| 单个 element | $x_0[b,s,c]\sim\mathcal{N}(0,1)$ | 一个标量，一次标准 Gaussian 抽样 |
+| 单个样本 | $\operatorname{vec}(x_0[b])\sim\mathcal{N}(0,I_{2048})$ | 2048 个相互独立的 Gaussian element 组成一个 vector |
+| 整个 batch | $B$ 个独立的 2048 维 vector | `torch.randn_like` 同时生成一批 Gaussian 样本 |
+
+因此，“每个 element 独立采样”和“整个 vector 服从 $\mathcal{N}(0,I)$”并不矛盾：前一句描述生成方式，后一句描述这些 element 合在一起后的联合分布。
+
+目标 latent $x_1$ 不需要、也通常不会保持这种独立 Gaussian 结构。逐 channel 标准化只能让单个 channel 的均值和方差更规整，不能消除 channel 之间或空间 token 之间的相关性。Flow Matching 学的正是从独立的 Gaussian 源点 $x_0$ 到带有空间结构和 channel 相关性的目标 latent $x_1$ 的运输过程。
 
 然后用直线概率路径连接源点和真实 latent：
 
@@ -94,6 +143,48 @@ flowchart LR
 
 ## 3. 第一层：看每个 channel 的边缘分布
 
+先把尺寸和展开方式固定下来。原始图片经过 VAE encoder 后，张量形状是：
+
+$$
+\text{image}:[B,3,32,32]
+\xrightarrow{E}
+\text{latent map}:[B,32,8,8].
+$$
+
+这里的 32 是 latent channel 数，$8\times8$ 是空间网格。`encode_tokens()` 使用
+
+```python
+mean.flatten(start_dim=2).transpose(1, 2)
+```
+
+把 `[B,32,8,8]` 变成 Flow 使用的 `[B,64,32]`：
+
+1. `flatten(start_dim=2)` 把空间维度 `8×8` 按行优先展开成 64 个位置，得到 `[B,32,64]`；
+2. `transpose(1, 2)` 交换 channel 和位置，得到 `[B,64,32]`；
+3. 第二维是 token/空间位置，第三维是每个 token 的 32 个 channel。
+
+展开顺序可以写成：
+
+$$
+i=0,1,\ldots,63,
+\qquad
+\text{row}=\lfloor i/8\rfloor,
+\qquad
+\text{col}=i\bmod 8.
+$$
+
+解码时执行相反操作。`decode_tokens()` 把 `[B,64,32]` 先转回 `[B,32,64]`，再 reshape 成 `[B,32,8,8]`，最后交给 VAE decoder。
+
+统计脚本还会再做一次展开。它把 `[B,64,32]` reshape 成 `[B×64,32]`：
+
+$$
+\underbrace{[B,64,32]}_{\text{样本} \times \text{token} \times \text{channel}}
+\longrightarrow
+\underbrace{[B\cdot64,32]}_{\text{每一行是一个 token observation}}.
+$$
+
+这样计算出来的 `mean`、`std` 和分位数，是“该类别所有样本、所有空间 token 汇总后，每个 channel 的总体分布”。它适合回答 channel 的整体尺度是否匹配，但会把不同空间位置混在一起；因此报告另外保存 `token_channel_*` 和 `token_*` 字段，用来查看每个 8×8 token 的局部差异。
+
 把 token 和样本维度展开后，对每个 channel 比较真实 latent 与生成 latent 的均值、标准差和分位数：
 
 $$
@@ -109,6 +200,50 @@ $$
 | `std_ratio` | 生成变化范围是否足够 | 接近 1 最好；明显小于 1 表示方差收缩 |
 | `q10 / median / q90` | 尾部和中位数是否相似 | 三个分位点都接近才算形状相似 |
 | `outside_real_3sigma` | 是否出现大量越界样本 | 只能做粗筛，不能代替联合分布检查 |
+
+表里的 `real round-trip` 和 `generated round-trip` 不是像素空间的重建误差，也不是把生成图和某张真实图逐像素比较。它们检查的是 latent 能否被当前 VAE 的 decoder 和 encoder 互相解释。
+
+对任意 latent $z$，诊断脚本计算：
+
+$$
+z
+\xrightarrow{D}
+D(z)
+\xrightarrow{E}
+E(D(z)),
+$$
+
+然后计算 latent 空间中的 RMSE：
+
+$$
+\operatorname{RT\text{-}RMSE}(z)
+=
+\sqrt{
+\operatorname{mean}
+\left[
+\left(E(D(z))-z\right)^2
+\right]
+}.
+$$
+
+两列的输入不同，但计算过程完全相同：
+
+| 列名 | 输入 latent | 它测量什么 |
+|---|---|---|
+| `real round-trip` | 真实图片经过 VAE encoder 得到的 $z_{\text{real}}$ | VAE 自己的不可逆误差和 decoder 基线 |
+| `generated round-trip` | Flow 采样得到的 $z_{\text{gen}}$ | 生成 latent 是否落在 decoder 熟悉的有效区域 |
+
+`real round-trip` 必然不为 0，因为 VAE 的 decoder 不可能完美保留所有信息，重新 encode 后也不会完全回到原 latent。因此它是一个必要的参考下限。真正要看的不是 generated round-trip 是否为 0，而是它和 real round-trip 的差距：
+
+$$
+\Delta_{\text{RT}}
+=
+\operatorname{RT\text{-}RMSE}(z_{\text{gen}})
+-
+\operatorname{RT\text{-}RMSE}(z_{\text{real}}).
+$$
+
+如果两者接近，说明 Flow 生成的 latent 和真实 encoder latent 一样，处于 VAE decoder 能稳定处理的区域；如果 generated round-trip 明显更高，说明 Flow 输出虽然还能被 decoder 解码，但已经偏离了 VAE 训练过的 latent manifold。反过来，如果两者都很高，首先应该怀疑 VAE 的重建和 decoder，而不是 Flow。
 
 当前实验的类别平均结果如下：
 
@@ -126,6 +261,8 @@ $$
 | truck | 0.0091 | 0.8715 | 0.0914 | 0.1043 |
 
 结果说明：生成 latent 的均值已经相当接近真实 latent，但标准差大多只有真实值的 85%–94%。模型生成了分布的中心，却没有覆盖完整的变化范围。这就是 under-dispersed latent：图像通常有正确的颜色块和大体语义，但局部纹理会偏安全、偏平均。
+
+这张表中的 round-trip 也给出了第二条证据：每个类别的 generated round-trip 都高于 real round-trip。真实值约为 `0.0866–0.0919`，生成值约为 `0.0985–0.1108`，差距约为 `0.0066–0.0195`。因此当前 Flow 的问题不只是方差变小，生成点也比真实 encoder latent 更偏离 VAE manifold。
 
 `outside_real_3sigma` 约为 0.2%–0.4%，没有显示出大量爆炸性越界。因此当前首要问题不是少数离群点，而是整体方差偏小。
 
