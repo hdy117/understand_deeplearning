@@ -35,7 +35,12 @@ import torch
 import torch.nn.functional as F
 from torch.amp import autocast, GradScaler
 from torch.optim import AdamW, SGD, Optimizer
-from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts, LRScheduler
+from torch.optim.lr_scheduler import (
+    CosineAnnealingWarmRestarts,
+    LambdaLR,
+    LRScheduler,
+)
+from torch.utils.tensorboard import SummaryWriter
 
 from cfg import model_config_pb2 as config_pb2
 from cfg.config_serializer import (
@@ -121,17 +126,60 @@ class TrainConfigBuilder:
 
 
 class LRSchedulerFactory:
-    """CosineAnnealingWarmRestarts，10 epoch 一轮。"""
+    """学习率调度器。
 
-    def __init__(self, period_epochs: int = 10, eta_min: float = 1e-6) -> None:
+    - ``"warm_restart"``：CosineAnnealingWarmRestarts，每 ``period_epochs``
+      个 epoch 重启一次。适合长训练（100+ epoch）；40 epoch 预算下重启
+      会把已收敛的权重反复打乱（exp004 实测比 plain cosine 低 1 个点）。
+    - ``"cosine"``：普通余弦退火，整个训练只衰减一次。40 epoch 预算下
+      的默认选择（exp002 实测最优）。
+    - ``"none"``：恒定 lr，只用于对照。
+    """
+
+    def __init__(
+        self,
+        scheduler: str = "cosine",
+        period_epochs: int = 10,
+        t_mult: int = 2,
+        eta_min: float = 1e-6,
+    ) -> None:
+        if scheduler not in ("warm_restart", "cosine", "none"):
+            raise ValueError(
+                f"unknown scheduler {scheduler!r}; "
+                "expected warm_restart / cosine / none"
+            )
+        self.scheduler = scheduler
         self.period_epochs = period_epochs
+        self.t_mult = t_mult
         self.eta_min = eta_min
 
-    def build(self, optimizer: Optimizer, steps_per_epoch: int) -> LRScheduler:
-        # scheduler 以「步」为粒度，所以一个周期 = period_epochs * steps_per_epoch
-        t_0 = max(1, self.period_epochs * steps_per_epoch)
-        return CosineAnnealingWarmRestarts(
-            optimizer, T_0=t_0, T_mult=1, eta_min=self.eta_min
+    def build(
+        self,
+        optimizer: Optimizer,
+        steps_per_epoch: int,
+        total_epochs: int,
+    ) -> LRScheduler:
+        if self.scheduler == "none":
+            return LambdaLR(optimizer, lambda _: 1.0)
+
+        # 调度器以「步」为粒度，所以周期要换算成步数
+        if self.scheduler == "warm_restart":
+            t_0 = max(1, self.period_epochs * steps_per_epoch)
+            return CosineAnnealingWarmRestarts(
+                optimizer, T_0=t_0, T_mult=self.t_mult, eta_min=self.eta_min
+            )
+
+        # plain cosine：整个训练一个衰减周期
+        total_steps = max(1, total_epochs * steps_per_epoch)
+        base_lr = max(optimizer.param_groups[0]["lr"], 1e-12)
+        # LambdaLR 返回的是「相对 base_lr 的比例」，先把 eta_min 换算成比例
+        eta_ratio = min(1.0, self.eta_min / base_lr)
+        return LambdaLR(
+            optimizer,
+            lambda step: eta_ratio
+            + (1.0 - eta_ratio)
+            * 0.5
+            * (1.0 + math.cos(math.pi * min(1.0, step / total_steps))),
         )
 
 
@@ -188,6 +236,7 @@ class Trainer:
         data_dir: Path,
         *,
         attention_backend: str = "sdpa",
+        scheduler_name: str = "cosine",
         scheduler_period_epochs: int = 10,
         compile_model: bool = True,
         num_workers: int = 16,
@@ -197,6 +246,7 @@ class Trainer:
         self.train_cfg = train_cfg
         self.data_dir = Path(data_dir)
         self.attention_backend = attention_backend
+        self.scheduler_name = scheduler_name
         self.scheduler_period_epochs = scheduler_period_epochs
         self.compile_model = compile_model
         self.num_workers = num_workers
@@ -205,6 +255,8 @@ class Trainer:
         self.device = torch.device(train_cfg.device)
         self.output_dir = Path(train_cfg.output_dir)
         self.history: list[EpochRecord] = []
+        self.writer: SummaryWriter | None = None
+        self._global_step = 0
 
     def _save_run_meta(self) -> None:
         """记录跑这一轮时的环境与实现选择，便于复现实验。"""
@@ -228,7 +280,7 @@ class Trainer:
             "torch_compile": self.compile_model,
             "num_workers": self.num_workers,
             "prefetch_factor": self.prefetch_factor,
-            "lr_scheduler": "CosineAnnealingWarmRestarts",
+            "lr_scheduler": self.scheduler_name,
             "lr_scheduler_period_epochs": self.scheduler_period_epochs,
             "lr_scheduler_eta_min": 1e-6,
             "amp": "bf16",
@@ -274,6 +326,9 @@ class Trainer:
         save_json(self.train_cfg, self.output_dir / "train_config.json")
         self._save_run_meta()
 
+        # TensorBoard：曲线写到 <experiment>/tensorboard/
+        self.writer = SummaryWriter(log_dir=str(self.output_dir / "tensorboard"))
+
         logger.info("=" * 70)
         logger.info(
             "device: {}",
@@ -283,8 +338,7 @@ class Trainer:
         logger.info("train_config:\n{}", to_json(self.train_cfg))
         logger.info("attention_backend: {}", self.attention_backend)
         logger.info("gradient_checkpointing: {}", self.model_cfg.gradient_checkpointing)
-        logger.info("lr_scheduler: CosineAnnealingWarmRestarts(period={} epochs)",
-                    self.scheduler_period_epochs)
+        logger.info("lr_scheduler: {} (period={} epochs)", self.scheduler_name, self.scheduler_period_epochs)
         logger.info("output_dir: {}", self.output_dir)
 
         # 数据
@@ -314,21 +368,43 @@ class Trainer:
             self.raw_model.gradient_checkpointing,
         )
 
+        # 超参数记进 TensorBoard 的 HPARAMS 面板（方便跨实验对比）
+        self.writer.add_hparams(
+            {
+                "d_model": self.model_cfg.d_model,
+                "n_layer": self.model_cfg.n_layer,
+                "n_head": self.model_cfg.n_head,
+                "batch_size": self.train_cfg.batch_size,
+                "lr": self.train_cfg.lr,
+                "weight_decay": self.train_cfg.weight_decay,
+                "epochs": self.train_cfg.epochs,
+                "backend": self.attention_backend,
+                "grad_ckpt": int(self.model_cfg.gradient_checkpointing),
+            },
+            {"hparam/params": float(self.n_param)},
+        )
+
         self.model = torch.compile(self.raw_model) if self.compile_model else self.raw_model
 
         # 优化器与调度器
         self.optimizer = self._build_optimizer(self.model)
         steps_per_epoch = len(self.train_loader)
         self.scheduler = LRSchedulerFactory(
-            period_epochs=self.scheduler_period_epochs
-        ).build(self.optimizer, steps_per_epoch)
+            scheduler=self.scheduler_name,
+            period_epochs=self.scheduler_period_epochs,
+        ).build(self.optimizer, steps_per_epoch, self.train_cfg.epochs)
         self.scaler = GradScaler("cuda", enabled=False)  # bf16 不需要
 
         logger.info(
-            "start training: {} steps/epoch, {} epochs, restart every {} epochs",
+            "start training: {} steps/epoch, {} epochs, scheduler={}{}",
             steps_per_epoch,
             self.train_cfg.epochs,
-            self.scheduler_period_epochs,
+            self.scheduler_name,
+            (
+                f" (period={self.scheduler_period_epochs} epochs)"
+                if self.scheduler_name == "warm_restart"
+                else ""
+            ),
         )
 
     # ---- 单步 ----
@@ -348,6 +424,7 @@ class Trainer:
             )
         self.optimizer.step()
         self.scheduler.step()
+        self._global_step += 1
         return loss.detach(), logits.detach()
 
     @torch.no_grad()
@@ -384,11 +461,34 @@ class Trainer:
             correct += (logits.argmax(dim=-1) == labels.to(self.device)).sum()
             seen += batch
 
+            # 每 10 步记一次逐 step 曲线（比 epoch 粒度细，看 loss 抖动）
+            if self.writer is not None and self._global_step % 10 == 0:
+                self.writer.add_scalar(
+                    "step/train_loss", loss.item(), self._global_step
+                )
+                self.writer.add_scalar(
+                    "step/lr",
+                    self.optimizer.param_groups[0]["lr"],
+                    self._global_step,
+                )
+
         torch.cuda.synchronize()
         epoch_time = time.perf_counter() - start
         train_loss = loss_sum.item() / seen
         train_acc = correct.item() / seen
         test_loss, test_acc = self.evaluate()
+
+        # epoch 粒度曲线
+        if self.writer is not None:
+            self.writer.add_scalar("epoch/train_loss", train_loss, epoch)
+            self.writer.add_scalar("epoch/train_acc", train_acc, epoch)
+            self.writer.add_scalar("epoch/test_loss", test_loss, epoch)
+            self.writer.add_scalar("epoch/test_acc", test_acc, epoch)
+            self.writer.add_scalar(
+                "epoch/lr", self.optimizer.param_groups[0]["lr"], epoch
+            )
+            self.writer.add_scalar("epoch/throughput_img_s", seen / epoch_time, epoch)
+            self.writer.flush()
 
         return EpochRecord(
             epoch=epoch,
@@ -453,9 +553,17 @@ class Trainer:
             json.dumps([r.as_dict() for r in self.history], indent=2),
             encoding="utf-8",
         )
+
+        # 最终最优结果也作为标量记进 TensorBoard，便于跨实验横向比较
+        if self.writer is not None:
+            self.writer.add_scalar("summary/best_test_acc", best_acc, best_epoch)
+            self.writer.close()
+            self.writer = None
+
         logger.info("=" * 70)
         logger.info("training done. best test_acc = {:.4f} (epoch {})", best_acc, best_epoch)
         logger.info("checkpoints in {}", self.output_dir)
+        logger.info("tensorboard: tensorboard --logdir {}", self.output_dir / "tensorboard")
 
         return TrainResult(
             best_acc=best_acc,
@@ -484,8 +592,11 @@ class ArgumentParser:
         p.add_argument("--output-dir", type=str, default=None)
         p.add_argument("--backend", choices=("sdpa", "naive"), default="sdpa",
                        help="sdpa=fused flash attention; naive=explicit matrix")
+        p.add_argument("--scheduler", choices=("cosine", "warm_restart", "none"),
+                       default="cosine",
+                       help="cosine=单次余弦衰减（默认）; warm_restart=周期重启")
         p.add_argument("--restart-epochs", type=int, default=10,
-                       help="CosineAnnealingWarmRestarts 的周期（epoch）")
+                       help="warm_restart 的周期（epoch）")
         p.add_argument("--no-compile", action="store_true", help="关闭 torch.compile")
         return p.parse_args(argv)
 
@@ -516,6 +627,7 @@ def main(argv: list[str]) -> int:
         train_cfg,
         Path(args.data_dir),
         attention_backend=args.backend,
+        scheduler_name=args.scheduler,
         scheduler_period_epochs=args.restart_epochs,
         compile_model=not args.no_compile,
     )
