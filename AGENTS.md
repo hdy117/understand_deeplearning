@@ -1,5 +1,36 @@
 # AGENTS.md — understand_deeplearning 工作区记忆
 
+## 2026-11-28 会话：flow_matching 的 CFG 实验
+
+### 完成的工作
+
+| 内容 | 产出 |
+|---|---|
+| CFG 实现 | `null_label_embedding` + 10% label dropout + `forward_with_guidance()`；旧 checkpoint 兼容加载；新增 `--data-dir` / `--null-label-prob` / `--guidance-scale` / `--reset-best-loss` |
+| 训练 | d128/h8/l12 从 epoch-160 续训 40 epoch（160→199），best loss **1.326022**（pre-CFG 1.326609） |
+| 引导扫描 | w=0..4，每档 10k latent；分离度 0.304→0.855，FID 在 w≤1.5 前基本平（43.06→43.72），w≥2 后爆（w=4: 92.67） |
+| 新增脚本 | `eval_flow_guidance.py`、`analyze_velocity_floor.py`、`plot_guidance_sweep.py` |
+| 新增测试 | `tests/test_flow_cfg.py`（9 个，全过） |
+| 报告 | `flow_matching/flow_matching_experiments_2026-11-28.md`（取代 11-27 的报告） |
+
+### 本轮关键结论
+
+- **velocity MSE 已贴近地板**：常数预测 1.974、最优线性预测器 1.399、模型 1.310；
+  4 个 latent channel 里第 2 个是纯噪声（SNR 0.0011），贡献 29% 的 loss 且模型完全学不动。
+- **CFG 是有效的「类别典型性旋钮」，但不是主瓶颈**：classes 分离度 +180%，
+  但 FID 谷底仍在 w=1，最好只比 baseline 好 3%。
+- **EMA 是单项收益最便宜的改动**：latent Fréchet 44.41 → 42.62，而 velocity 反而略差。
+- next：EMA+CFG 组合 → 去掉/旋转死 channel → 加训练预算 → token-level label 注入。
+
+### 环境坑（重要）
+
+`/mnt/e` 是 9p drvfs（`access=client`），部分文件的权限会静默变成 `000`，
+递归 `chmod` 不生效，`find -readable` 的统计也不可信（要用真实 `open()` 验证）。
+可靠解法：用 PowerShell 从 Windows 侧重拷一份到 `flow_matching/data_rw/`，
+训练和评估都传 `--data-dir data_rw`。详见报告「产物清单」末尾的说明。
+
+---
+
 ## 2026-11-08 会话：sequence v5 教学重构
 
 ### 完成的工作

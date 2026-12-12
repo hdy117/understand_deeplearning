@@ -1,0 +1,110 @@
+syntax = "proto3";
+
+package config;
+
+// =============================================================================
+// Transformer 配置 schema
+//
+// 记号（与 UDL 第 12 章一致）：
+//   B   = batch size
+//   N   = sequence length（<= max_seq_len）
+//   D   = d_model
+//   H   = n_head
+//   D_h = d_model / n_head
+//   X   ∈ R^{B×N×D}
+//
+// 文件里有两块互不依赖的配置：
+//   ModelConfig —— 只描述「模型长什么样」（计算图与参数量）
+//   TrainConfig —— 只描述「怎么训练」（优化器、batch、学习率）
+// proto3 的零值即默认值；注释里写了「0 表示」的字段由实现映射到默认。
+//
+// 实现侧必须校验的不变量：
+//   d_model > 0, n_layer >= 1, n_head > 0, d_model % n_head == 0
+//   d_ff > 0（或 0 → 4 * d_model）
+//   vocab_size > 0, max_seq_len > 0
+//   n_kv_head == 0 或 n_head % n_kv_head == 0
+//   0 <= dropout < 1, 0 <= attention_dropout < 1
+// =============================================================================
+
+// 优化器类型。
+enum OptimType {
+  SGD = 0;    // 默认：plain SGD（可配 momentum）
+  ADAMW = 1;  // Adam + 解耦 weight decay
+}
+
+// 位置编码方式。
+enum PositionalEncoding {
+  POSITIONAL_ENCODING_NONE = 0;         // 不加位置；只用于消融实验
+  POSITIONAL_ENCODING_SINUSOIDAL = 1;   // 固定 sin/cos，无参数
+  POSITIONAL_ENCODING_ROPE = 2;         // 旋转位置编码，作用在每层 Q/K 上
+}
+
+// 归一化层类型。
+enum NormType {
+  NORM_TYPE_LAYERNORM = 0;    // 每个 token 的 D 维：减均值、除标准差
+  NORM_TYPE_RMSNORM = 1;      // 只除 RMS，不减均值
+}
+
+// FFN 激活函数。
+enum ActivationFuncType {
+  ACTIVATION_RELU = 0;
+  ACTIVATION_GELU = 1;
+  ACTIVATION_SILU = 2;
+}
+
+// 注意力里 K/V 的共享方式。
+enum AttentionType {
+  ATTENTION_TYPE_MHA = 0;          // 每个 head 独立 K/V
+  ATTENTION_TYPE_GQA = 1;          // 每 n_kv_head 个 head 共享一组 K/V
+}
+
+message ModelConfig {
+  reserved 10;  // 曾用于 scale_qk；scaling 恒为 sqrt(d_head)，不走配置
+  reserved "scale_qk";
+
+  // ---------------- 核心维度 ----------------
+  int32 d_model = 1;      // D：token 表示维度，也是 residual stream 宽度；必须 > 0
+  int32 n_head = 2;       // 注意力头数 H；必须整除 d_model
+  int32 n_layer = 3;      // Transformer block 堆叠层数；必须 >= 1
+  int32 d_ffn_factor = 4; // FFN 隐藏维；0 表示 4 * d_model
+  int32 vocab_size = 5;   // tokenizer 词表大小；必须 > 0
+  int32 max_seq_len = 6;  // 上下文窗口 N_max；必须 > 0
+
+  // ---------------- 注意力 ----------------
+  AttentionType attention_type = 7;
+  int32 n_kv_head = 8;           // GQA 的 KV 头数；0 表示 n_head（即 MHA）
+  bool causal = 9;               // true：decoder 因果 mask；false：双向（encoder）
+  float attention_dropout = 11;  // attention 权重上的 dropout；0 表示关闭
+
+  // ---------------- 前馈网络 ----------------
+  ActivationFuncType activation = 12;
+
+  // ---------------- 归一化与残差 ----------------
+  NormType norm_type = 13;
+  float norm_eps = 14;  // LayerNorm/RMSNorm 的 eps；0 表示 1e-5
+
+  // ---------------- 位置编码 ----------------
+  PositionalEncoding positional_encoding = 16;
+  float rope_theta = 17;  // RoPE 基频；0 表示 10000；仅 RoPE 生效
+
+  // ---------------- 嵌入与输出 ----------------
+  float init_std = 20;       // 参数初始化标准差；0 表示 0.02
+
+  // ---------------- 正则与运行时 ----------------
+  bool gradient_checkpointing = 22;  // 用重算换显存；默认关闭
+  bool use_flash_attention = 23;     // 有 CUDA 时走 fused kernel；默认关闭
+}
+
+message TrainConfig {
+  OptimType optimizer = 1;    // 默认 SGD
+  float lr = 2;               // 学习率；0 表示 1e-3
+  float weight_decay = 3;     // 权重衰减；AdamW 下为解耦衰减
+  float momentum = 4;         // SGD 的 momentum；0 表示关闭
+  float grad_clip_norm = 5;   // 梯度范数裁剪阈值；0 表示不裁剪
+  int32 batch_size = 6;       // 必须 > 0
+  int32 epochs = 7;           // 必须 >= 1
+  int32 warmup_steps = 8;     // 学习率 warmup 步数；0 表示不 warmup
+  int64 seed = 9;             // 随机种子；0 表示不固定
+  string device = 10;         // "cuda" / "cpu" / "mps"；空串表示自动选择
+  string output_dir = 11;     // checkpoint 与日志目录；空串表示当前目录
+}

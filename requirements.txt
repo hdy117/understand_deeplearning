@@ -1,0 +1,38 @@
+# understand_deeplearning —— 全部 Python 依赖
+# 覆盖 flow_matching/ 与 transformer/ 两个目录。
+# Python 3.12（版本已与当前 conda 环境 py312 对齐）。
+#
+# 安装：
+#   pip install -r requirements.txt
+# protobuf 的代码生成另需 protoc（非 pip 包），见 transformer/cfg/generate_proto.sh。
+
+# ---- 深度学习 ----
+torch==2.15.0
+torchvision==0.29.2
+torchaudio==2.11.1
+
+# ---- 数值与图像 ----
+numpy==2.5.5
+scipy==1.18.1
+pillow==13.0.0
+
+# ---- 绘图 ----
+matplotlib==3.11.2
+
+# ---- 日志 ----
+loguru==0.8.0
+
+# ---- 配置序列化（.proto -> *_pb2.py）----
+protobuf==3.20.3
+grpcio-tools==1.86.0   # 提供 python -m grpc_tools.protoc（没有系统 protoc 时用）
+
+# ---- 配置 UI ----
+PyQt6==6.12.1          # transformer/config_ui.py
+
+# ---- 可选：评测与指标 ----
+lpips==0.1.4           # flow_matching/vae.py 的 LPIPS 损失；导入时才需要
+
+# ---- 开发/测试 ----
+# 测试用标准库 unittest 编写，无需额外依赖；pytest 仅用于更友好的运行/发现：
+#   python -m pytest flow_matching/tests
+pytest==8.3.5

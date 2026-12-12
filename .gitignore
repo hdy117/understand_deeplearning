@@ -2,8 +2,15 @@
 !.gitignore
 __pycache__/
 *.pyc
-*.proto
 *.json
+# 模型配置是实验记录，需要入库
+!transformer/cfg/*.json
 data
 *.log
 *.pt
+
+# protobuf 生成物（由 transformer/cfg/generate_proto.sh 重新生成）
+*_pb2.py
+*_pb2.pyi
+# protobuf 二进制配置（从 json 可重建）
+*.bin
