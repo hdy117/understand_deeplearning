@@ -95,9 +95,16 @@ message ModelConfig {
   bool use_flash_attention = 23;     // 有 CUDA 时走 fused kernel；默认关闭
 }
 
+// 学习率调度器。
+enum LRSchedulerType {
+  LR_SCHEDULER_COSINE = 0;         // 单次余弦衰减（默认，40 epoch 预算下最优）
+  LR_SCHEDULER_WARM_RESTART = 1;   // 周期性重启，适合 100+ epoch 长训练
+  LR_SCHEDULER_NONE = 2;           // 恒定 lr，仅用于对照
+}
+
 message TrainConfig {
   OptimType optimizer = 1;    // 默认 SGD
-  float lr = 2;               // 学习率；0 表示 1e-3
+  float lr = 2;               // 峰值学习率；0 表示 1e-3
   float weight_decay = 3;     // 权重衰减；AdamW 下为解耦衰减
   float momentum = 4;         // SGD 的 momentum；0 表示关闭
   float grad_clip_norm = 5;   // 梯度范数裁剪阈值；0 表示不裁剪
@@ -107,4 +114,9 @@ message TrainConfig {
   int64 seed = 9;             // 随机种子；0 表示不固定
   string device = 10;         // "cuda" / "cpu" / "mps"；空串表示自动选择
   string output_dir = 11;     // checkpoint 与日志目录；空串表示当前目录
+
+  // ---------------- 学习率调度 ----------------
+  LRSchedulerType lr_scheduler = 12;   // 默认 LR_SCHEDULER_COSINE
+  int32 lr_period_epochs = 13;         // warm_restart 的周期；0 表示 10
+  float lr_eta_min = 14;               // 衰减下限；0 表示 1e-6
 }

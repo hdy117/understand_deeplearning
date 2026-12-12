@@ -80,10 +80,16 @@ def make_default() -> config_pb2.ModelConfig:
 # ---------------------------------------------------------------------------
 
 
-def to_json(config: Message, indent: int = 2) -> str:
-    """任意 proto message -> JSON 文本；未设置的字段不会出现。"""
+def to_json(config: Message, indent: int = 2, include_defaults: bool = False) -> str:
+    """任意 proto message -> JSON 文本。
+
+    ``include_defaults=False``（默认）只输出显式设置过的字段；
+    实验记录场景传 ``True``，把零值字段（如 ``lr_scheduler=COSINE``）
+    也写出来，避免"配置里没写"和"用了默认值"无法区分。
+    """
     return json_format.MessageToJson(
         config,
+        including_default_value_fields=include_defaults,
         preserving_proto_field_name=True,
         indent=indent,
     )
@@ -121,12 +127,20 @@ def load_json(path: str | Path, message: Message | None = None) -> Message:
 
 
 def save_json(
-    config: Message, path: str | Path | None = None
+    config: Message,
+    path: str | Path | None = None,
+    *,
+    include_defaults: bool = False,
 ) -> Path:
-    """保存任意 proto message 为 JSON；path 缺省写 ``cfg/default.json``。"""
+    """保存任意 proto message 为 JSON；path 缺省写 ``cfg/default.json``。
+
+    实验记录用 ``include_defaults=True``，让零值字段也落盘。
+    """
     path = Path(path) if path is not None else DEFAULT_JSON
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(to_json(config) + "\n", encoding="utf-8")
+    path.write_text(
+        to_json(config, include_defaults=include_defaults) + "\n", encoding="utf-8"
+    )
     return path
 
 

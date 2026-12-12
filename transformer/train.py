@@ -100,6 +100,8 @@ class TrainConfigBuilder:
         lr: float | None = None,
         device: str | None = None,
         output_dir: str | Path | None = None,
+        lr_scheduler: int | None = None,
+        lr_period_epochs: int | None = None,
     ) -> config_pb2.TrainConfig:
         cfg = config_pb2.TrainConfig(
             optimizer=config_pb2.ADAMW,
@@ -109,10 +111,14 @@ class TrainConfigBuilder:
             grad_clip_norm=1.0,
             batch_size=256,
             epochs=40,
-            warmup_steps=0,     # warm restart 自带重启，不需要线性 warmup
+            warmup_steps=0,     # 用调度器自身的衰减，不用线性 warmup
             seed=42,
             device="cuda",
-            output_dir=str(output_dir or EXPERIMENTS_DIR / "exp003-flash-ckpt"),
+            output_dir=str(output_dir or EXPERIMENTS_DIR / "exp005-plain-cosine"),
+            # 调度器配置随 TrainConfig 一起落盘（train_config.json）
+            lr_scheduler=config_pb2.LR_SCHEDULER_COSINE,
+            lr_period_epochs=10,
+            lr_eta_min=1e-6,
         )
         if epochs is not None:
             cfg.epochs = epochs
@@ -122,6 +128,10 @@ class TrainConfigBuilder:
             cfg.lr = lr
         if device is not None:
             cfg.device = device
+        if lr_scheduler is not None:
+            cfg.lr_scheduler = lr_scheduler
+        if lr_period_epochs is not None:
+            cfg.lr_period_epochs = lr_period_epochs
         return cfg
 
 
@@ -134,7 +144,16 @@ class LRSchedulerFactory:
     - ``"cosine"``：普通余弦退火，整个训练只衰减一次。40 epoch 预算下
       的默认选择（exp002 实测最优）。
     - ``"none"``：恒定 lr，只用于对照。
+
+    参数全部来自 ``TrainConfig``（lr_scheduler / lr_period_epochs /
+    lr_eta_min），因此每次实验的调度器配置都会随 train_config.json 落盘。
     """
+
+    _PROTO_TO_NAME = {
+        config_pb2.LR_SCHEDULER_COSINE: "cosine",
+        config_pb2.LR_SCHEDULER_WARM_RESTART: "warm_restart",
+        config_pb2.LR_SCHEDULER_NONE: "none",
+    }
 
     def __init__(
         self,
@@ -152,6 +171,18 @@ class LRSchedulerFactory:
         self.period_epochs = period_epochs
         self.t_mult = t_mult
         self.eta_min = eta_min
+
+    @classmethod
+    def from_train_config(cls, cfg: config_pb2.TrainConfig) -> "LRSchedulerFactory":
+        """从 TrainConfig 构造；0 值按 proto 注释里的默认语义解释。"""
+        name = cls._PROTO_TO_NAME.get(cfg.lr_scheduler)
+        if name is None:
+            raise ValueError(f"unknown lr_scheduler enum: {cfg.lr_scheduler}")
+        return cls(
+            scheduler=name,
+            period_epochs=cfg.lr_period_epochs or 10,
+            eta_min=cfg.lr_eta_min or 1e-6,
+        )
 
     def build(
         self,
@@ -236,8 +267,6 @@ class Trainer:
         data_dir: Path,
         *,
         attention_backend: str = "sdpa",
-        scheduler_name: str = "cosine",
-        scheduler_period_epochs: int = 10,
         compile_model: bool = True,
         num_workers: int = 16,
         prefetch_factor: int = 8,
@@ -246,11 +275,12 @@ class Trainer:
         self.train_cfg = train_cfg
         self.data_dir = Path(data_dir)
         self.attention_backend = attention_backend
-        self.scheduler_name = scheduler_name
-        self.scheduler_period_epochs = scheduler_period_epochs
         self.compile_model = compile_model
         self.num_workers = num_workers
         self.prefetch_factor = prefetch_factor
+
+        # 调度器配置完全来自 TrainConfig，保证随 train_config.json 一起记录
+        self.scheduler_factory = LRSchedulerFactory.from_train_config(train_cfg)
 
         self.device = torch.device(train_cfg.device)
         self.output_dir = Path(train_cfg.output_dir)
@@ -280,9 +310,9 @@ class Trainer:
             "torch_compile": self.compile_model,
             "num_workers": self.num_workers,
             "prefetch_factor": self.prefetch_factor,
-            "lr_scheduler": self.scheduler_name,
-            "lr_scheduler_period_epochs": self.scheduler_period_epochs,
-            "lr_scheduler_eta_min": 1e-6,
+            "lr_scheduler": self.scheduler_factory.scheduler,
+            "lr_scheduler_period_epochs": self.scheduler_factory.period_epochs,
+            "lr_scheduler_eta_min": self.scheduler_factory.eta_min,
             "amp": "bf16",
             "seed": self.train_cfg.seed,
         }
@@ -322,8 +352,16 @@ class Trainer:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # 三份实验元数据：模型结构 / 训练超参 / 运行环境
-        save_json(self.model_cfg, self.output_dir / "model_config.json")
-        save_json(self.train_cfg, self.output_dir / "train_config.json")
+        save_json(
+            self.model_cfg,
+            self.output_dir / "model_config.json",
+            include_defaults=True,
+        )
+        save_json(
+            self.train_cfg,
+            self.output_dir / "train_config.json",
+            include_defaults=True,
+        )
         self._save_run_meta()
 
         # TensorBoard：曲线写到 <experiment>/tensorboard/
@@ -338,7 +376,7 @@ class Trainer:
         logger.info("train_config:\n{}", to_json(self.train_cfg))
         logger.info("attention_backend: {}", self.attention_backend)
         logger.info("gradient_checkpointing: {}", self.model_cfg.gradient_checkpointing)
-        logger.info("lr_scheduler: {} (period={} epochs)", self.scheduler_name, self.scheduler_period_epochs)
+        logger.info("lr_scheduler: {} (period={} epochs)", self.scheduler_factory.scheduler, self.scheduler_factory.period_epochs)
         logger.info("output_dir: {}", self.output_dir)
 
         # 数据
@@ -389,20 +427,19 @@ class Trainer:
         # 优化器与调度器
         self.optimizer = self._build_optimizer(self.model)
         steps_per_epoch = len(self.train_loader)
-        self.scheduler = LRSchedulerFactory(
-            scheduler=self.scheduler_name,
-            period_epochs=self.scheduler_period_epochs,
-        ).build(self.optimizer, steps_per_epoch, self.train_cfg.epochs)
+        self.scheduler = self.scheduler_factory.build(
+            self.optimizer, steps_per_epoch, self.train_cfg.epochs
+        )
         self.scaler = GradScaler("cuda", enabled=False)  # bf16 不需要
 
         logger.info(
             "start training: {} steps/epoch, {} epochs, scheduler={}{}",
             steps_per_epoch,
             self.train_cfg.epochs,
-            self.scheduler_name,
+            self.scheduler_factory.scheduler,
             (
-                f" (period={self.scheduler_period_epochs} epochs)"
-                if self.scheduler_name == "warm_restart"
+                f" (period={self.scheduler_factory.period_epochs} epochs)"
+                if self.scheduler_factory.scheduler == "warm_restart"
                 else ""
             ),
         )
@@ -580,6 +617,13 @@ class Trainer:
 
 
 class ArgumentParser:
+    # CLI 字符串 -> proto 枚举
+    _SCHEDULER_TO_PROTO = {
+        "cosine": config_pb2.LR_SCHEDULER_COSINE,
+        "warm_restart": config_pb2.LR_SCHEDULER_WARM_RESTART,
+        "none": config_pb2.LR_SCHEDULER_NONE,
+    }
+
     @staticmethod
     def parse(argv: list[str]) -> argparse.Namespace:
         p = argparse.ArgumentParser(description="Train a Transformer on CIFAR-10")
@@ -615,6 +659,8 @@ def main(argv: list[str]) -> int:
         lr=args.lr,
         device=args.device,
         output_dir=args.output_dir,
+        lr_scheduler=ArgumentParser._SCHEDULER_TO_PROTO[args.scheduler],
+        lr_period_epochs=args.restart_epochs,
     )
 
     errors = check_model_cfg(model_cfg)
@@ -627,8 +673,7 @@ def main(argv: list[str]) -> int:
         train_cfg,
         Path(args.data_dir),
         attention_backend=args.backend,
-        scheduler_name=args.scheduler,
-        scheduler_period_epochs=args.restart_epochs,
+
         compile_model=not args.no_compile,
     )
     trainer.fit()
