@@ -199,16 +199,16 @@ class TransformerBlock(nn.Module):
         )
 
         # output, [..., n_kv_head, n_q_per_group, n_token, d_h_model]
-        v_out: torch.Tensor = torch.matmul(attention_score_scaled, v)
+        h: torch.Tensor = torch.matmul(attention_score_scaled, v)
         # output, [..., n_head, n_token, d_h_model]
-        v_out = v_out.view(*lead_dim, self.n_head, n_token, self.d_h_model)
+        h = h.view(*lead_dim, self.n_head, n_token, self.d_h_model)
         # output, [..., n_token, n_head, d_h_model]
-        v_out = v_out.transpose(-3, -2)
+        h = h.transpose(-3, -2)
         # output [..., n_token, d_model] with residual
-        v_out = x + v_out.reshape(*lead_dim, n_token, self.d_model)
+        h = x + h.reshape(*lead_dim, n_token, self.d_model)
 
         # ffn with residual
-        out: torch.Tensor = v_out + self.ffn.forward(self.norm_func_h(v_out))
+        out: torch.Tensor = h + self.ffn.forward(self.norm_func_h(h))
 
         return out
 
