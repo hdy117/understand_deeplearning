@@ -92,9 +92,7 @@ class TransformerBlock(nn.Module):
         )
 
         # output projection: 把各 head 拼回后做一次线性混合，再送进 residual
-        self.out_proj = nn.Linear(
-            in_features=self.d_model, out_features=self.d_model
-        )
+        self.out_proj = nn.Linear(in_features=self.d_model, out_features=self.d_model)
 
         # activation function
         self.activation_func = self.create_activation_func(self.activation_func_type)
