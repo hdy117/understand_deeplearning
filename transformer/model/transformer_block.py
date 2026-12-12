@@ -97,7 +97,10 @@ class TransformerBlock(nn.Module):
         )
 
         # norm function
-        self.norm_func: nn.LayerNorm | nn.RMSNorm = self.create_norm_func(
+        self.norm_func_x: nn.LayerNorm | nn.RMSNorm = self.create_norm_func(
+            self.norm_func_type, self.norm_eps
+        )
+        self.norm_func_h: nn.LayerNorm | nn.RMSNorm = self.create_norm_func(
             self.norm_func_type, self.norm_eps
         )
 
@@ -169,7 +172,7 @@ class TransformerBlock(nn.Module):
             )
 
         # norm
-        x_norm = self.norm_func(x)
+        x_norm = self.norm_func_x(x)
 
         # qkv projection
         # q:[..., n_kv_head, n_kv_pergroup, n_token, d_h_model]
@@ -205,7 +208,7 @@ class TransformerBlock(nn.Module):
         v_out = x + v_out.reshape(*lead_dim, n_token, self.d_model)
 
         # ffn with residual
-        out: torch.Tensor = v_out + self.ffn.forward(self.norm_func(v_out))
+        out: torch.Tensor = v_out + self.ffn.forward(self.norm_func_h(v_out))
 
         return out
 
