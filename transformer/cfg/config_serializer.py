@@ -1,9 +1,12 @@
-"""ModelConfig 的读写：JSON <-> proto 双向转换。
+"""ModelConfig / TrainConfig 的读写：JSON <-> proto 双向转换。
 
 配置文件统一用 protobuf 的 JSON 映射（``json_format``），而不是 protobuf
 二进制：它是纯文本，方便 diff、review、手改，也方便直接用 git 管理。
 字段名保持 proto 里的 ``snake_case``，不转 camelCase——配置文件应该和
 ``model_config.proto`` 长得一样，读文件时不用做两套名字的脑内翻译。
+
+序列化函数对任意 proto message 都成立；``ModelConfig`` 是缺省类型，
+``TrainConfig`` 通过显式传入空实例来解析。
 
 默认目录：
     transformer/cfg/            本目录：schema + 序列化代码 + .json / .bin 配置
@@ -24,6 +27,7 @@ import sys
 from pathlib import Path
 
 from google.protobuf import json_format
+from google.protobuf.message import Message
 
 from . import model_config_pb2 as config_pb2
 
@@ -76,8 +80,8 @@ def make_default() -> config_pb2.ModelConfig:
 # ---------------------------------------------------------------------------
 
 
-def to_json(config: config_pb2.ModelConfig, indent: int = 2) -> str:
-    """proto -> JSON 文本；未设置的 proto 字段不会出现。"""
+def to_json(config: Message, indent: int = 2) -> str:
+    """任意 proto message -> JSON 文本；未设置的字段不会出现。"""
     return json_format.MessageToJson(
         config,
         preserving_proto_field_name=True,
@@ -85,21 +89,26 @@ def to_json(config: config_pb2.ModelConfig, indent: int = 2) -> str:
     )
 
 
-def from_json(text: str) -> config_pb2.ModelConfig:
-    """JSON 文本 -> proto；未知字段直接报错，避免拼错的键被静默吞掉。"""
-    config = config_pb2.ModelConfig()
-    json_format.Parse(text, config, ignore_unknown_fields=False)
-    return config
+def from_json(text: str, message: Message | None = None) -> Message:
+    """JSON 文本 -> proto message。
+
+    ``message`` 缺省解析为 ``ModelConfig``（兼容旧调用）；传入空的
+    ``TrainConfig()`` 等实例即可解析其它类型。未知字段直接报错，避免
+    拼错的键被静默吞掉。
+    """
+    target = message if message is not None else config_pb2.ModelConfig()
+    json_format.Parse(text, target, ignore_unknown_fields=False)
+    return target
 
 
-def to_binary(config: config_pb2.ModelConfig) -> bytes:
+def to_binary(config: Message) -> bytes:
     return config.SerializeToString()
 
 
-def from_binary(data: bytes) -> config_pb2.ModelConfig:
-    config = config_pb2.ModelConfig()
-    config.ParseFromString(data)
-    return config
+def from_binary(data: bytes, message: Message | None = None) -> Message:
+    target = message if message is not None else config_pb2.ModelConfig()
+    target.ParseFromString(data)
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -107,12 +116,14 @@ def from_binary(data: bytes) -> config_pb2.ModelConfig:
 # ---------------------------------------------------------------------------
 
 
-def load_json(path: str | Path) -> config_pb2.ModelConfig:
-    return from_json(Path(path).read_text(encoding="utf-8"))
+def load_json(path: str | Path, message: Message | None = None) -> Message:
+    return from_json(Path(path).read_text(encoding="utf-8"), message)
 
 
-def save_json(config: config_pb2.ModelConfig, path: str | Path | None = None) -> Path:
-    """保存 JSON 配置；缺省写 ``cfg/default.json``，自动建 ``cfg/``。"""
+def save_json(
+    config: Message, path: str | Path | None = None
+) -> Path:
+    """保存任意 proto message 为 JSON；path 缺省写 ``cfg/default.json``。"""
     path = Path(path) if path is not None else DEFAULT_JSON
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(to_json(config) + "\n", encoding="utf-8")

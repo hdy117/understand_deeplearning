@@ -104,8 +104,8 @@ class TransformerBlock(nn.Module):
             self.norm_func_type, self.norm_eps
         )
 
-        # drop out
-        self.atten_dropout = nn.Dropout(p=self.drop_out)
+        # drop out works only when training
+        self.atten_dropout = nn.Dropout(p=self.drop_out if self.training else 0.0)
 
         # ffn
         self.ffn = nn.Sequential(

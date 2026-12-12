@@ -1,21 +1,21 @@
 """CIFAR-10 分类 Transformer。
 
-两种 patch embedding 方式：
+结构：
+    image [B, 3, H, W]
+      -> ConvPatchStem      Conv2d(k=2, s=2) -> [B, 256, d_model]
+      -> + sinusoidal       [B, 256, d_model]     固定位置编码，无参数
+      -> N x TransformerBlock(Flash)
+      -> mean pool          [B, d_model]
+      -> LayerNorm + Linear -> [B, n_class]
 
-**方案一（Linear patchify）** ：数据集侧展平 patch，模型用 Linear 投影
-    image [B,3,32,32] -> 数据集 -> [B, N, p*p*3] -> Linear -> [B,N,d_model]
+可选项：
+- ``attention_backend``：``"sdpa"``（默认，fused scaled_dot_product_attention）
+  或 ``"naive"``（显式 [B,H,T,T] 矩阵，用来对照）。
+- ``gradient_checkpointing``：用重算换显存，激活峰值从 ~8GB 降到 ~2GB，
+  代价是训练慢 20-30%。来自 ``model_config.gradient_checkpointing``。
 
-**方案二（Conv2d stem，推荐）** ：patch 切分与投影由卷积一次完成
-    Conv2d(3, d_model, kernel_size=p, stride=p)
-    image [B,3,32,32] -> conv -> [B, d_model, 16, 16] -> flatten -> [B, 256, d_model]
-
-方案二的优点：
-- Conv2d 在 GPU 上融合了一次性完成切分 + 投影，比 Linear 的 reshape 路径快
-- token 数 16x16=256，是方案一（8x8=64）的 4 倍，每个 token 看到的区域更细
-- 用 stride=p 的非重叠卷积，等价于 ViT 的 patch embedding，但权重共享在 kernel 上
-
-之外都是标准的 ViT 结构：sinusoidal 位置编码 + N x TransformerBlock + mean pool。
-位置编码方案由 ``model_config.positional_encoding`` 决定（SINUSOIDAL 为默认）。
+``TransformerBlock`` 来自 ``model/transformer_block.py`` 或
+``model/transformer_block_flash.py``，本文件不修改它们。
 """
 
 from __future__ import annotations
@@ -24,12 +24,19 @@ import math
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from cfg import model_config_pb2 as config_pb2
 from model.transformer_block import TransformerBlock
+from model.transformer_block_flash import TransformerBlockFlash
 from utils import get_logger, check_model_cfg
 
 logger = get_logger()
+
+_BLOCK_TYPES = {
+    "sdpa": TransformerBlockFlash,
+    "naive": TransformerBlock,
+}
 
 
 def sinusoidal_encoding(n_token: int, d_model: int) -> torch.Tensor:
@@ -68,9 +75,7 @@ class ConvPatchStem(nn.Module):
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         # [B, 3, H, W] -> [B, d_model, g, g] -> [B, g*g, d_model]
-        x = self.proj(image)
-        x = x.flatten(2).transpose(1, 2)
-        return x
+        return self.proj(image).flatten(2).transpose(1, 2)
 
 
 class ImageClassifier(nn.Module):
@@ -87,47 +92,44 @@ class ImageClassifier(nn.Module):
         patch_size: int = 2,
         image_size: int = 32,
         in_channels: int = 3,
-        stem: str = "conv",
+        attention_backend: str = "sdpa",
+        gradient_checkpointing: bool | None = None,
     ) -> None:
         super().__init__()
+        if attention_backend not in _BLOCK_TYPES:
+            raise ValueError(
+                f"attention_backend must be one of {sorted(_BLOCK_TYPES)}, "
+                f"got {attention_backend!r}"
+            )
+
         self.model_config = model_config
         self.n_class = n_class
         self.patch_size = patch_size
         self.image_size = image_size
-        self.stem_type = stem
+        self.attention_backend = attention_backend
+
+        # 显式参数优先，否则读 model_config；两边都没设则关闭
+        if gradient_checkpointing is None:
+            gradient_checkpointing = bool(model_config.gradient_checkpointing)
+        self.gradient_checkpointing = gradient_checkpointing
+        self._grad_ckpt_active = False
 
         d_model = model_config.d_model
-
-        # --- patch embedding ---
-        if stem == "conv":
-            # Conv2d 完成 patch 切分 + 投影；token 数由卷积输出尺寸决定
-            self.patch_stem = ConvPatchStem(in_channels, d_model, patch_size)
-            grid = image_size // patch_size
-            n_token = grid * grid
-        elif stem == "linear":
-            # 备选：Linear 投影（需要数据集侧展平 patch）
-            patch_dim = patch_size * patch_size * in_channels
-            self.input_proj = nn.Linear(patch_dim, d_model)
-            self.patch_stem = None
-            grid = image_size // patch_size
-            n_token = grid * grid
-        else:
-            raise ValueError(f"unknown stem type: {stem}")
-
-        self.n_token = n_token
+        grid = image_size // patch_size
         self.grid = grid
+        self.n_token = grid * grid
+
+        # --- patch embedding：全部在模型内部完成 ---
+        self.patch_stem = ConvPatchStem(in_channels, d_model, patch_size)
 
         # --- 位置编码 ---
         if (
             model_config.positional_encoding
             == config_pb2.POSITIONAL_ENCODING_SINUSOIDAL
         ):
-            pe = sinusoidal_encoding(n_token, d_model)
+            pe = sinusoidal_encoding(self.n_token, d_model)
             self.register_buffer("position_encoding", pe, persistent=False)
-        elif (
-            model_config.positional_encoding
-            == config_pb2.POSITIONAL_ENCODING_NONE
-        ):
+        elif model_config.positional_encoding == config_pb2.POSITIONAL_ENCODING_NONE:
             self.position_encoding = None
         else:
             raise NotImplementedError(
@@ -136,9 +138,10 @@ class ImageClassifier(nn.Module):
             )
 
         # --- Transformer blocks ---
+        block_cls = _BLOCK_TYPES[attention_backend]
         self.blocks = nn.ModuleList(
             [
-                TransformerBlock(
+                block_cls(
                     d_model=d_model,
                     n_head=model_config.n_head,
                     ffn_factor=model_config.d_ffn_factor or 4,
@@ -160,6 +163,7 @@ class ImageClassifier(nn.Module):
 
         self._init_weights(model_config.init_std or 0.02)
 
+    # ------------------------------------------------------------------
     def _init_weights(self, std: float) -> None:
         """GPT-2 风格初始化：Linear/Conv 权重 N(0, std)；LayerNorm 权重置 1。"""
         for module in self.modules():
@@ -172,23 +176,29 @@ class ImageClassifier(nn.Module):
                 if module.bias is not None:
                     nn.init.zeros_(module.bias)
 
+    # ------------------------------------------------------------------
+    def train(self, mode: bool = True) -> "ImageClassifier":
+        """gradient checkpointing 只在训练时生效（eval 下重算没有收益）。"""
+        self._grad_ckpt_active = bool(mode and self.gradient_checkpointing)
+        return super().train(mode)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # 方案二：x = [B, 3, H, W]
-        # 方案一：x = [B, N, patch_dim]
-        if self.stem_type == "conv":
-            x = self.patch_stem(x)          # [B, N, d_model]
-        else:
-            x = self.input_proj(x)
+        # x: [B, 3, H, W]
+        x = self.patch_stem(x)  # [B, N, d_model]
 
         if self.position_encoding is not None:
             x = x + self.position_encoding[:, : x.size(1)]
 
         for block in self.blocks:
-            x = block(x)
+            if self._grad_ckpt_active:
+                # use_reentrant=False 支持非张量输入输出、兼容 autocast
+                x = checkpoint(block, x, use_reentrant=False)
+            else:
+                x = block(x)
 
-        x = x.mean(dim=1)                   # [B, d_model]
+        x = x.mean(dim=1)  # [B, d_model]
         x = self.head_norm(x)
-        return self.head(x)                 # [B, n_class]
+        return self.head(x)  # [B, n_class]
 
 
 def build_classifier(
@@ -198,7 +208,8 @@ def build_classifier(
     *,
     patch_size: int = 2,
     image_size: int = 32,
-    stem: str = "conv",
+    attention_backend: str = "sdpa",
+    gradient_checkpointing: bool | None = None,
 ) -> ImageClassifier:
     """构造并按配置校验后搬到 device。"""
     errors = check_model_cfg(model_config)
@@ -209,7 +220,8 @@ def build_classifier(
         n_class=n_class,
         patch_size=patch_size,
         image_size=image_size,
-        stem=stem,
+        attention_backend=attention_backend,
+        gradient_checkpointing=gradient_checkpointing,
     ).to(device)
 
 
@@ -219,20 +231,28 @@ if __name__ == "__main__":
     cfg = make_default()
     cfg.d_model = 256
     cfg.n_head = 8
-    cfg.n_layer = 6
-    cfg.positional_encoding = config_pb2.POSITIONAL_ENCODING_SINUSOIDAL
-    cfg.norm_type = config_pb2.NORM_TYPE_LAYERNORM
+    cfg.n_layer = 8
     cfg.activation = config_pb2.ACTIVATION_RELU
-    cfg.attention_type = config_pb2.ATTENTION_TYPE_MHA
-    cfg.causal = False
     cfg.attention_dropout = 0.1
+    cfg.causal = False
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    model = build_classifier(cfg, n_class=10, device=dev, patch_size=2, stem="conv")
-    n_param = sum(p.numel() for p in model.parameters())
-    logger.info("model params: {:,}", n_param)
-    logger.info("tokens: {}", model.n_token)
-
-    img = torch.randn(8, 3, 32, 32, device=dev)
-    logits = model(img)
-    logger.info("logits shape: {}", tuple(logits.shape))
+    for backend in ("sdpa", "naive"):
+        for ckpt in (False, True):
+            m = build_classifier(
+                cfg,
+                n_class=10,
+                device=dev,
+                attention_backend=backend,
+                gradient_checkpointing=ckpt,
+            ).train()
+            logits = m(torch.randn(8, 3, 32, 32, device=dev))
+            n_param = sum(p.numel() for p in m.parameters())
+            logger.info(
+                "backend={} ckpt={} params={:,} tokens={} logits={}",
+                backend,
+                ckpt,
+                n_param,
+                m.n_token,
+                tuple(logits.shape),
+            )
