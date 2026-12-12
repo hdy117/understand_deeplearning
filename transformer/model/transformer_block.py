@@ -177,8 +177,8 @@ class TransformerBlock(nn.Module):
 
         # qkv projection
         # q:[..., n_kv_head, n_kv_pergroup, n_token, d_h_model]
-        # q:[..., n_kv_head, 1, n_token, d_h_model]
-        # q:[..., n_kv_head, 1, n_token, d_h_model]
+        # k:[..., n_kv_head, 1, n_token, d_h_model]
+        # v:[..., n_kv_head, 1, n_token, d_h_model]
         q, k, v = self.qkv_proj(x_norm)
 
         # attention score
