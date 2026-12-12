@@ -206,8 +206,6 @@ def check_model_cfg(model_config: "config_pb2.ModelConfig | None") -> list[str]:
             "d_ffn_factor must be >= 0 "
             f"(0 = 4 * d_model), got {model_config.d_ffn_factor}"
         )
-    if model_config.vocab_size <= 0:
-        errors.append(f"vocab_size must be > 0, got {model_config.vocab_size}")
     if model_config.max_seq_len <= 0:
         errors.append(f"max_seq_len must be > 0, got {model_config.max_seq_len}")
 

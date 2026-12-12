@@ -50,21 +50,23 @@ def make_default() -> config_pb2.ModelConfig:
 
     proto3 的零值本身并不自洽（``d_model=0``、``n_layer=0`` 都非法），
     所以这里显式给出一套合理的基线，UI 与脚本都以它为起点。
+
+    默认值对齐 CIFAR-10 图像分类：无 vocab（用 patch）、非因果、sinusoidal。
     """
     return config_pb2.ModelConfig(
         d_model=128,
         n_head=8,
         n_layer=6,
         d_ffn_factor=4,
-        vocab_size=32000,
-        max_seq_len=1024,
+        vocab_size=0,  # 图像分类不用词表；由 patch_dim 决定输入维度
+        max_seq_len=64,  # 32/4 = 8 -> 8x8 = 64 个 token
         attention_type=config_pb2.ATTENTION_TYPE_MHA,
-        causal=True,
+        causal=False,
         attention_dropout=0.1,
         activation=config_pb2.ACTIVATION_GELU,
         norm_type=config_pb2.NORM_TYPE_LAYERNORM,
         norm_eps=1e-5,
-        positional_encoding=config_pb2.POSITIONAL_ENCODING_LEARNED,
+        positional_encoding=config_pb2.POSITIONAL_ENCODING_SINUSOIDAL,
         init_std=0.02,
     )
 
