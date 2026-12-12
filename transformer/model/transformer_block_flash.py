@@ -95,6 +95,11 @@ class TransformerBlockFlash(nn.Module):
             in_features=self.d_model, out_features=self.d_h_model * self.n_kv_head
         )
 
+        # output projection: 把各 head 拼回后做一次线性混合，再送进 residual
+        self.out_proj = nn.Linear(
+            in_features=self.d_model, out_features=self.d_model
+        )
+
         # activation function
         self.activation_func = self.create_activation_func(self.activation_func_type)
 
@@ -200,8 +205,10 @@ class TransformerBlockFlash(nn.Module):
         # [..., n_head, n_token, d_h_model] -> [..., n_token, n_head, d_h_model]
         h = h.transpose(-3, -2)
 
+        # concat heads: [..., n_token, d_model]，再过 out_proj 做跨 head 混合
+        h = self.out_proj(h.reshape(*lead_dim, n_token, self.d_model))
         # output [..., n_token, d_model] with residual
-        h = x + h.reshape(*lead_dim, n_token, self.d_model)
+        h = x + h
 
         # ffn with residual
         out: torch.Tensor = h + self.ffn.forward(self.norm_func_h(h))
