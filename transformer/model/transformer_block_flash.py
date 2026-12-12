@@ -96,9 +96,7 @@ class TransformerBlockFlash(nn.Module):
         )
 
         # activation function
-        self.activation_func_type = self.create_activation_func(
-            self.activation_func_type
-        )
+        self.activation_func = self.create_activation_func(self.activation_func_type)
 
         # norm function
         self.norm_func_x: nn.LayerNorm | nn.RMSNorm = self.create_norm_func(
@@ -114,7 +112,7 @@ class TransformerBlockFlash(nn.Module):
                 in_features=self.d_model,
                 out_features=self.d_model_ffn,
             ),
-            self.activation_func_type,
+            self.activation_func,
             nn.Linear(
                 in_features=self.d_model_ffn,
                 out_features=self.d_model,
