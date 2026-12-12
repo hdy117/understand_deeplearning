@@ -16,7 +16,6 @@ class TransformerBlock(nn.Module):
         n_head: int,
         ffn_factor: int,
         drop_out: float,
-        device: str = "cuda",
         causal: bool = False,
         activation_func_type: config_pb2.ActivationFuncType = config_pb2.ActivationFuncType.ACTIVATION_GELU,
         norm_func_type: config_pb2.NormType = config_pb2.NormType.NORM_TYPE_LAYERNORM,
@@ -206,7 +205,7 @@ class TransformerBlock(nn.Module):
         v_out = x + v_out.reshape(*lead_dim, n_token, self.d_model)
 
         # ffn with residual
-        out: torch.Tensor = v_out + self.ffn.forward(v_out)
+        out: torch.Tensor = v_out + self.ffn.forward(self.norm_func(v_out))
 
         return out
 
@@ -231,28 +230,3 @@ class TransformerBlock(nn.Module):
             return nn.RMSNorm(self.d_model, eps=norm_eps)
         else:
             raise ValueError(f"invalid norm_func_type: {norm_func_type}")
-
-
-class Transformer(nn.Module):
-    def __init__(self, model_config: config_pb2.ModelConfig | None = None):
-        super().__init__()
-
-        # set model config
-        self.model_config = model_config
-
-        if not self.__check_model_cfg__(self.model_config):
-            raise ValueError(f"invalid model_config: {self.model_config}")
-
-    def __check_model_cfg__(
-        self, model_config: config_pb2.ModelConfig | None = None
-    ) -> bool:
-        """校验 ModelConfig；失败时把所有问题一次性写进日志。"""
-        errors = check_model_cfg(model_config)
-        if errors:
-            logger.error(
-                "invalid ModelConfig ({} problem(s)):\n  - {}",
-                len(errors),
-                "\n  - ".join(errors),
-            )
-            return False
-        return True
