@@ -209,6 +209,32 @@ def check_model_cfg(model_config: "config_pb2.ModelConfig | None") -> list[str]:
     if model_config.max_seq_len <= 0:
         errors.append(f"max_seq_len must be > 0, got {model_config.max_seq_len}")
 
+    # ---- 图像 patch 切分 ----
+    patch_size = model_config.patch_size or 2   # 0 表示默认 2
+    image_size = model_config.image_size or 32  # 0 表示默认 32
+    if patch_size <= 0:
+        errors.append(f"patch_size must be > 0, got {model_config.patch_size}")
+    if image_size <= 0:
+        errors.append(f"image_size must be > 0, got {model_config.image_size}")
+    if patch_size > 0 and image_size > 0 and image_size % patch_size != 0:
+        errors.append(
+            f"image_size ({image_size}) must be divisible by "
+            f"patch_size ({patch_size})"
+        )
+    elif patch_size > 0 and image_size > 0:
+        if model_config.stem_cct:
+            # CCT tokenizer：conv(k3,s1,p1) 保持尺寸，maxpool(k3,s2,p1) 减半
+            side = (image_size + 2 - 3) // 1 + 1
+            side = (side + 2 - 3) // 2 + 1
+        else:
+            side = image_size // patch_size
+        expected_tokens = side * side
+        if model_config.max_seq_len < expected_tokens:
+            errors.append(
+                f"max_seq_len ({model_config.max_seq_len}) is smaller than the "
+                f"token count {expected_tokens}"
+            )
+
     # ---- 注意力 ----
     if not 0.0 <= model_config.attention_dropout < 1.0:
         errors.append(

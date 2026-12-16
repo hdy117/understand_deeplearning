@@ -17,6 +17,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Dataset
 from torchvision.io import read_image
+from torchvision.transforms import RandAugment
 
 from utils import get_logger
 
@@ -40,16 +41,28 @@ class ImageDataset(Dataset):
     """按目录读取图像，返回 ``([3, H, W] float32, label)``。
 
     训练集启用 RandomCrop(padding=4) + RandomHorizontalFlip。
+    ``normalize=True`` 时用 CIFAR-10 的 mean/std 归一化（在增强之后应用）。
     """
+
+    # CIFAR-10 全程统计量（与 CCT / 常见 CIFAR 配方一致）
+    CIFAR_MEAN: tuple[float, float, float] = (0.4914, 0.4822, 0.4465)
+    CIFAR_STD: tuple[float, float, float] = (0.2470, 0.2435, 0.2616)
 
     def __init__(
         self,
         root: str | Path,
         split: str,
         augment: bool = False,
+        randaugment: bool = False,
+        normalize: bool = False,
     ) -> None:
         self.root = Path(root) / split
         self.augment = augment
+        self.randaugment = randaugment
+        self.normalize = normalize
+        self._randaugment_op = (
+            RandAugment(num_ops=2, magnitude=9) if randaugment else None
+        )
 
         classes = sorted(
             name for name in os.listdir(self.root) if (self.root / name).is_dir()
@@ -74,18 +87,20 @@ class ImageDataset(Dataset):
             raise ValueError(f"no images found under {self.root}")
 
         logger.info(
-            "{}: {} images, {} classes{}",
+            "{}: {} images, {} classes{}{}{}",
             split,
             len(self.paths),
             len(self.classes),
             " (augmented)" if augment else "",
+            " (randaugment)" if randaugment else "",
+            " (cifar-norm)" if normalize else "",
         )
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def _augment(self, image: torch.Tensor) -> torch.Tensor:
-        """在 [3, H, W] 上做 RandomCrop(32, padding=4) + HorizontalFlip。"""
+        """在 [3, H, W] 上做 RandomCrop(32, padding=4) + Flip + RandAugment。"""
         _, h, w = image.shape
         pad = 4
         # 反射填充比零填充更自然，避免把黑边当成真实像素
@@ -95,12 +110,25 @@ class ImageDataset(Dataset):
         image = image[:, top : top + h, left : left + w]
         if torch.rand(1).item() < 0.5:
             image = torch.flip(image, dims=[2])
+        if self._randaugment_op is not None:
+            # torchvision 的 RandAugment 要求 uint8；本管线内部是 [0,1] float
+            image = (image.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+            image = self._randaugment_op(image).float() / 255.0
         return image
+
+    def _normalize(self, image: torch.Tensor) -> torch.Tensor:
+        """按 CIFAR-10 的逐通道 mean/std 归一化。"""
+        mean = image.new_tensor(self.CIFAR_MEAN).view(3, 1, 1)
+        std = image.new_tensor(self.CIFAR_STD).view(3, 1, 1)
+        return (image - mean) / std
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, int]:
         image = read_image(str(self.paths[index])).float() / 255.0  # [3, H, W]
         if self.augment:
             image = self._augment(image)
+        if self.normalize:
+            # 增强之后再做归一化：RandAugment 需要 [0,1] 域
+            image = self._normalize(image)
         return image, self.labels[index]
 
 
@@ -113,14 +141,22 @@ def build_dataloaders(
     persistent_workers: bool = True,
     prefetch_factor: int = 8,
     device: str | torch.device = "cuda",
+    randaugment: bool = False,
+    normalize: bool = False,
 ) -> tuple[DataLoader, DataLoader, tuple[str, ...]]:
     """构建 train/test DataLoader，返回 (train, test, classes)。
 
     ``num_workers`` / ``prefetch_factor`` 是给 GPU 喂数据的关键：太小 GPU 会
     等 CPU 解码 PNG；太大抢内存。persistent_workers 避免每个 epoch 重启进程。
     """
-    train_set = ImageDataset(data_dir, "train", augment=True)
-    test_set = ImageDataset(data_dir, "test", augment=False)
+    train_set = ImageDataset(
+        data_dir,
+        "train",
+        augment=True,
+        randaugment=randaugment,
+        normalize=normalize,
+    )
+    test_set = ImageDataset(data_dir, "test", augment=False, normalize=normalize)
 
     if train_set.classes != test_set.classes:
         raise ValueError("train and test class sets differ")

@@ -1,17 +1,22 @@
 """CIFAR-10 分类训练。
 
-用法：
-    python train.py                        # 默认配置
-    python train.py --config cfg/my.json   # 指定 ModelConfig
-    python train.py --epochs 30            # 覆盖 epoch 数
-    python train.py --backend naive        # 换回显式 attention 做对照
+用法（配置全部来自 cfg/ 下的 JSON，不在代码里改超参）：
+    python train.py --model-config cfg/exp008-model.json \
+                    --train-config cfg/exp008-train.json
+
+    # 可选运行时参数（不属于训练配置）
+    --data-dir 数据集目录（默认 ./data）
+    --no-compile 关闭 torch.compile
 
 结构（OOP）：
-    TrainConfigBuilder   —— 从 proto / CLI 覆盖项构造训练超参
-    ModelConfigBuilder   —— 构造模型超参
-    LRSchedulerFactory   —— CosineAnnealingWarmRestarts（10 epoch 一轮）
+    ConfigLoader         —— 从 cfg/*.json 读 ModelConfig / TrainConfig
+    LRSchedulerFactory   —— 由 TrainConfig.lr_scheduler 决定（cosine / warm_restart / none）
     Trainer              —— 数据、模型、优化器、训练循环、评估、checkpoint
     main()               —— 只做参数解析与装配
+
+attention 后端由 ModelConfig.use_flash_attention 决定：
+    true  -> TransformerBlockFlash（fused SDPA）
+    false -> TransformerBlock（显式注意力矩阵）
 
 设计要点：
 - bf16 autocast（RTX 5080 支持，数值比 fp16 稳，不需要 GradScaler）
@@ -26,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import random
 import sys
 import time
 from dataclasses import dataclass, field
@@ -39,13 +45,13 @@ from torch.optim.lr_scheduler import (
     CosineAnnealingWarmRestarts,
     LambdaLR,
     LRScheduler,
+    SequentialLR,
 )
 from torch.utils.tensorboard import SummaryWriter
 
 from cfg import model_config_pb2 as config_pb2
 from cfg.config_serializer import (
     load_json,
-    make_default,
     save_json,
     to_json,
 )
@@ -56,83 +62,47 @@ from utils import check_model_cfg, get_logger, setup_logger
 logger = get_logger()
 
 ROOT = Path(__file__).resolve().parent
-EXPERIMENTS_DIR = ROOT / "experiments"
 
 
 # ---------------------------------------------------------------------------
-# 配置构造
+# 配置加载
 # ---------------------------------------------------------------------------
 
 
-class ModelConfigBuilder:
-    """按实验需要构造 ModelConfig。"""
+class ConfigLoader:
+    """从 cfg/*.json 读取实验配置。
+
+    约定：每个实验在 cfg/ 下放一对文件
+        <name>-model.json   ModelConfig
+        <name>-train.json   TrainConfig
+    训练脚本只负责加载，不在代码里写任何默认超参。
+    """
 
     @staticmethod
-    def build() -> config_pb2.ModelConfig:
-        """用户指定：SINUSOIDAL / LayerNorm / ReLU / MHA，d_model=256。"""
-        cfg = make_default()
-        cfg.d_model = 256
-        cfg.n_head = 8
-        cfg.n_layer = 8
-        cfg.d_ffn_factor = 4
-        cfg.max_seq_len = 256
-        cfg.vocab_size = 0          # 图像分类不用词表
-        cfg.attention_type = config_pb2.ATTENTION_TYPE_MHA
-        cfg.causal = False
-        cfg.attention_dropout = 0.1
-        cfg.activation = config_pb2.ACTIVATION_RELU
-        cfg.norm_type = config_pb2.NORM_TYPE_LAYERNORM
-        cfg.norm_eps = 1e-5
-        cfg.positional_encoding = config_pb2.POSITIONAL_ENCODING_SINUSOIDAL
-        cfg.init_std = 0.02
-        cfg.gradient_checkpointing = True   # 默认开启：1.38GB vs 4.70GB
+    def load_model(path: str | Path) -> config_pb2.ModelConfig:
+        cfg = load_json(Path(path), config_pb2.ModelConfig())
+        errors = check_model_cfg(cfg)
+        if errors:
+            raise ValueError(
+                f"invalid model config in {path}:\n  - " + "\n  - ".join(errors)
+            )
         return cfg
-
-
-class TrainConfigBuilder:
-    """按实验需要构造 TrainConfig，并应用 CLI 覆盖。"""
 
     @staticmethod
-    def build(
-        *,
-        epochs: int | None = None,
-        batch_size: int | None = None,
-        lr: float | None = None,
-        device: str | None = None,
-        output_dir: str | Path | None = None,
-        lr_scheduler: int | None = None,
-        lr_period_epochs: int | None = None,
-    ) -> config_pb2.TrainConfig:
-        cfg = config_pb2.TrainConfig(
-            optimizer=config_pb2.ADAMW,
-            lr=3e-4,
-            weight_decay=0.05,
-            momentum=0.9,       # SGD 才用；AdamW 下忽略
-            grad_clip_norm=1.0,
-            batch_size=256,
-            epochs=40,
-            warmup_steps=0,     # 用调度器自身的衰减，不用线性 warmup
-            seed=42,
-            device="cuda",
-            output_dir=str(output_dir or EXPERIMENTS_DIR / "exp005-plain-cosine"),
-            # 调度器配置随 TrainConfig 一起落盘（train_config.json）
-            lr_scheduler=config_pb2.LR_SCHEDULER_COSINE,
-            lr_period_epochs=10,
-            lr_eta_min=1e-6,
-        )
-        if epochs is not None:
-            cfg.epochs = epochs
-        if batch_size is not None:
-            cfg.batch_size = batch_size
-        if lr is not None:
-            cfg.lr = lr
-        if device is not None:
-            cfg.device = device
-        if lr_scheduler is not None:
-            cfg.lr_scheduler = lr_scheduler
-        if lr_period_epochs is not None:
-            cfg.lr_period_epochs = lr_period_epochs
+    def load_train(path: str | Path) -> config_pb2.TrainConfig:
+        cfg = load_json(Path(path), config_pb2.TrainConfig())
+        if cfg.batch_size <= 0:
+            raise ValueError(f"batch_size must be > 0, got {cfg.batch_size}")
+        if cfg.epochs < 1:
+            raise ValueError(f"epochs must be >= 1, got {cfg.epochs}")
+        if cfg.optimizer == config_pb2.SGD and cfg.momentum < 0:
+            raise ValueError(f"momentum must be >= 0, got {cfg.momentum}")
         return cfg
+
+    @staticmethod
+    def attention_backend(model_cfg: config_pb2.ModelConfig) -> str:
+        """use_flash_attention -> block 实现。"""
+        return "sdpa" if model_cfg.use_flash_attention else "naive"
 
 
 class LRSchedulerFactory:
@@ -159,18 +129,24 @@ class LRSchedulerFactory:
         self,
         scheduler: str = "cosine",
         period_epochs: int = 10,
-        t_mult: int = 2,
+        t_mult: int = 1,
         eta_min: float = 1e-6,
+        warmup_steps: int = 0,
     ) -> None:
         if scheduler not in ("warm_restart", "cosine", "none"):
             raise ValueError(
                 f"unknown scheduler {scheduler!r}; "
                 "expected warm_restart / cosine / none"
             )
+        if t_mult < 1:
+            raise ValueError(f"t_mult must be >= 1, got {t_mult}")
+        if warmup_steps < 0:
+            raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps}")
         self.scheduler = scheduler
         self.period_epochs = period_epochs
         self.t_mult = t_mult
         self.eta_min = eta_min
+        self.warmup_steps = warmup_steps
 
     @classmethod
     def from_train_config(cls, cfg: config_pb2.TrainConfig) -> "LRSchedulerFactory":
@@ -181,7 +157,10 @@ class LRSchedulerFactory:
         return cls(
             scheduler=name,
             period_epochs=cfg.lr_period_epochs or 10,
+            # 0 表示 1（恒定周期）；>0 时每轮周期乘以该值
+            t_mult=cfg.lr_t_mult or 1,
             eta_min=cfg.lr_eta_min or 1e-6,
+            warmup_steps=cfg.warmup_steps,
         )
 
     def build(
@@ -189,6 +168,43 @@ class LRSchedulerFactory:
         optimizer: Optimizer,
         steps_per_epoch: int,
         total_epochs: int,
+    ) -> LRScheduler:
+        total_steps = max(1, total_epochs * steps_per_epoch)
+        # 先捕获基准 lr：调度器构造会改写 optimizer 的 lr，
+        # 晚读会把 decay 的基准拿错（实测会导致 lr 恒为恒值）。
+        base_lr = max(optimizer.param_groups[0]["lr"], 1e-12)
+
+        # 线性 warmup：前 warmup_steps 步 lr 从 base/warmup 线性升到 base，
+        # 之后交给主调度器。用 SequentialLR 拼接，主调度器从第 0 步重新计。
+        if 0 < self.warmup_steps < total_steps:
+            main = self._build_main(
+                optimizer,
+                steps_per_epoch=steps_per_epoch,
+                total_steps=total_steps - self.warmup_steps,
+                base_lr=base_lr,
+            )
+            warmup = LambdaLR(
+                optimizer,
+                lambda step: (step + 1) / self.warmup_steps,
+            )
+            return SequentialLR(
+                optimizer, [warmup, main], milestones=[self.warmup_steps]
+            )
+
+        return self._build_main(
+            optimizer,
+            steps_per_epoch=steps_per_epoch,
+            total_steps=total_steps,
+            base_lr=base_lr,
+        )
+
+    def _build_main(
+        self,
+        optimizer: Optimizer,
+        *,
+        steps_per_epoch: int,
+        total_steps: int,
+        base_lr: float,
     ) -> LRScheduler:
         if self.scheduler == "none":
             return LambdaLR(optimizer, lambda _: 1.0)
@@ -200,9 +216,8 @@ class LRSchedulerFactory:
                 optimizer, T_0=t_0, T_mult=self.t_mult, eta_min=self.eta_min
             )
 
-        # plain cosine：整个训练一个衰减周期
-        total_steps = max(1, total_epochs * steps_per_epoch)
-        base_lr = max(optimizer.param_groups[0]["lr"], 1e-12)
+        # plain cosine：主调度器覆盖 total_steps（已扣除 warmup）一个衰减周期
+        total_steps = max(1, total_steps)
         # LambdaLR 返回的是「相对 base_lr 的比例」，先把 eta_min 换算成比例
         eta_ratio = min(1.0, self.eta_min / base_lr)
         return LambdaLR(
@@ -252,6 +267,54 @@ class TrainResult:
     n_param: int = 0
 
 
+def mix_batch(
+    images: torch.Tensor,
+    labels: torch.Tensor,
+    num_classes: int,
+    *,
+    mixup_alpha: float = 0.8,
+    cutmix_alpha: float = 1.0,
+    mix_prob: float = 0.5,
+    label_smoothing: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """按概率对一个 batch 做 MixUp 或 CutMix，返回 (图像, soft targets)。
+
+    ``mix_prob`` 是「不混、MixUp、CutMix」三选一时触发混合的概率；触发后
+    两种混合各占一半。未触发时返回 ``(images, None)``，调用方走普通 CE。
+
+    ``label_smoothing > 0`` 时，先在 one-hot 上做平滑再按 λ 混合，等价于
+    对混合后的目标再做一次平滑（线性运算可交换）。
+    """
+    if mix_prob <= 0.0 or random.random() >= mix_prob:
+        return images, None
+
+    batch_size, _, height, width = images.shape
+    perm = torch.randperm(batch_size, device=images.device)
+    if random.random() < 0.5:
+        lam = random.betavariate(mixup_alpha, mixup_alpha)
+        mixed = lam * images + (1.0 - lam) * images[perm]
+    else:
+        lam = random.betavariate(cutmix_alpha, cutmix_alpha)
+        cut_ratio = math.sqrt(max(0.0, 1.0 - lam))
+        cut_w = int(width * cut_ratio)
+        cut_h = int(height * cut_ratio)
+        cx = random.randint(0, width)
+        cy = random.randint(0, height)
+        x1 = max(cx - cut_w // 2, 0)
+        y1 = max(cy - cut_h // 2, 0)
+        x2 = min(cx + cut_w // 2, width)
+        y2 = min(cy + cut_h // 2, height)
+        mixed = images.clone()
+        mixed[:, :, y1:y2, x1:x2] = images[perm][:, :, y1:y2, x1:x2]
+        lam = 1.0 - ((x2 - x1) * (y2 - y1) / (width * height))
+
+    soft = F.one_hot(labels, num_classes=num_classes).float()
+    if label_smoothing > 0:
+        soft = soft * (1.0 - label_smoothing) + label_smoothing / num_classes
+    soft = lam * soft + (1.0 - lam) * soft[perm]
+    return mixed, soft
+
+
 # ---------------------------------------------------------------------------
 # Trainer
 # ---------------------------------------------------------------------------
@@ -266,7 +329,6 @@ class Trainer:
         train_cfg: config_pb2.TrainConfig,
         data_dir: Path,
         *,
-        attention_backend: str = "sdpa",
         compile_model: bool = True,
         num_workers: int = 16,
         prefetch_factor: int = 8,
@@ -274,7 +336,8 @@ class Trainer:
         self.model_cfg = model_cfg
         self.train_cfg = train_cfg
         self.data_dir = Path(data_dir)
-        self.attention_backend = attention_backend
+        # attention 后端由模型配置决定，不再接受代码/CLI 覆盖
+        self.attention_backend = ConfigLoader.attention_backend(model_cfg)
         self.compile_model = compile_model
         self.num_workers = num_workers
         self.prefetch_factor = prefetch_factor
@@ -287,6 +350,8 @@ class Trainer:
         self.history: list[EpochRecord] = []
         self.writer: SummaryWriter | None = None
         self._global_step = 0
+        # 每个 epoch 开头由 _train_epoch 按 mixup_off_epoch 重新设置
+        self._mixup_active = bool(train_cfg.use_mixup_cutmix)
 
     def _save_run_meta(self) -> None:
         """记录跑这一轮时的环境与实现选择，便于复现实验。"""
@@ -312,9 +377,20 @@ class Trainer:
             "prefetch_factor": self.prefetch_factor,
             "lr_scheduler": self.scheduler_factory.scheduler,
             "lr_scheduler_period_epochs": self.scheduler_factory.period_epochs,
+            "lr_scheduler_t_mult": self.scheduler_factory.t_mult,
+            "lr_scheduler_warmup_steps": self.scheduler_factory.warmup_steps,
             "lr_scheduler_eta_min": self.scheduler_factory.eta_min,
             "amp": "bf16",
             "seed": self.train_cfg.seed,
+            "augmentation": {
+                "randaugment": bool(self.train_cfg.use_randaugment),
+                "mixup_cutmix": bool(self.train_cfg.use_mixup_cutmix),
+                "mixup_alpha": self.train_cfg.mixup_alpha or 0.8,
+                "cutmix_alpha": self.train_cfg.cutmix_alpha or 1.0,
+                "mix_prob": self.train_cfg.mix_prob or 0.5,
+                "label_smoothing": self.train_cfg.label_smoothing,
+                "mixup_off_epoch": self.train_cfg.mixup_off_epoch,
+            },
         }
         (self.output_dir / "run_meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -323,6 +399,8 @@ class Trainer:
     # ---- 装配 ----
     def _set_reproducible(self) -> None:
         torch.manual_seed(self.train_cfg.seed)
+        # MixUp/CutMix 的选择用的是 Python random，必须一起固定
+        random.seed(self.train_cfg.seed)
         if self.device.type == "cuda":
             torch.cuda.manual_seed_all(self.train_cfg.seed)
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -377,6 +455,16 @@ class Trainer:
         logger.info("attention_backend: {}", self.attention_backend)
         logger.info("gradient_checkpointing: {}", self.model_cfg.gradient_checkpointing)
         logger.info("lr_scheduler: {} (period={} epochs)", self.scheduler_factory.scheduler, self.scheduler_factory.period_epochs)
+        logger.info(
+            "augmentation: randaugment={} mixup_cutmix={} (mix_prob={}, mixup_alpha={}, cutmix_alpha={}, label_smoothing={}, mixup_off_epoch={})",
+            self.train_cfg.use_randaugment,
+            self.train_cfg.use_mixup_cutmix,
+            self.train_cfg.mix_prob or 0.5,
+            self.train_cfg.mixup_alpha or 0.8,
+            self.train_cfg.cutmix_alpha or 1.0,
+            self.train_cfg.label_smoothing,
+            self.train_cfg.mixup_off_epoch or "never",
+        )
         logger.info("output_dir: {}", self.output_dir)
 
         # 数据
@@ -386,16 +474,17 @@ class Trainer:
             num_workers=self.num_workers,
             prefetch_factor=self.prefetch_factor,
             device=self.device,
+            randaugment=self.train_cfg.use_randaugment,
+            normalize=self.train_cfg.use_cifar_norm,
         )
         logger.info("classes: {}", self.classes)
 
         # 模型：patchify 在模型内部（Conv2d stem），数据集只给原图
+        # patch_size / image_size 来自 model_config，不在此硬编码
         self.raw_model: ImageClassifier = build_classifier(
             self.model_cfg,
             n_class=len(self.classes),
             device=self.device,
-            patch_size=2,
-            image_size=32,
             attention_backend=self.attention_backend,
         )
         self.n_param = sum(p.numel() for p in self.raw_model.parameters())
@@ -449,9 +538,30 @@ class Trainer:
         images = images.to(self.device, non_blocking=True)
         labels = labels.to(self.device, non_blocking=True)
 
+        soft_targets = None
+        if self._mixup_active:
+            images, soft_targets = mix_batch(
+                images,
+                labels,
+                len(self.classes),
+                mixup_alpha=self.train_cfg.mixup_alpha or 0.8,
+                cutmix_alpha=self.train_cfg.cutmix_alpha or 1.0,
+                mix_prob=self.train_cfg.mix_prob or 0.5,
+                label_smoothing=self.train_cfg.label_smoothing,
+            )
+
         with autocast("cuda", dtype=torch.bfloat16):
             logits = self.model(images)
-            loss = F.cross_entropy(logits, labels)
+            if soft_targets is None:
+                loss = F.cross_entropy(
+                    logits,
+                    labels,
+                    label_smoothing=self.train_cfg.label_smoothing,
+                )
+            else:
+                # MixUp/CutMix 的软标签：手写 soft-target CE，保持 fp32 数值稳定
+                log_probs = F.log_softmax(logits.float(), dim=-1)
+                loss = -(soft_targets * log_probs).sum(dim=-1).mean()
 
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -485,7 +595,16 @@ class Trainer:
     # ---- 单 epoch ----
     def _train_epoch(self, epoch: int) -> EpochRecord:
         self.model.train()
+        # MixUp/CutMix 可以按 epoch 关闭（mixup_off_epoch）：末段在干净数据上精修
+        self._mixup_active = bool(self.train_cfg.use_mixup_cutmix) and (
+            self.train_cfg.mixup_off_epoch == 0
+            or epoch < self.train_cfg.mixup_off_epoch
+        )
         start = time.perf_counter()
+        # 本 epoch 实际使用的起始 lr。history 记录它，而不是 epoch 末
+        # scheduler.step() 之后的值——后者属于下一个 epoch 的首个 batch，
+        # 否则曲线会错位一个 epoch（restart 看起来发生在前一 epoch）。
+        lr_used = self.optimizer.param_groups[0]["lr"]
         loss_sum = torch.zeros((), device=self.device)
         correct = torch.zeros((), device=self.device, dtype=torch.long)
         seen = 0
@@ -533,7 +652,7 @@ class Trainer:
             train_acc=train_acc,
             test_loss=test_loss,
             test_acc=test_acc,
-            lr=self.optimizer.param_groups[0]["lr"],
+            lr=lr_used,
             epoch_time_s=epoch_time,
             throughput_img_s=seen / epoch_time,
         )
@@ -617,30 +736,20 @@ class Trainer:
 
 
 class ArgumentParser:
-    # CLI 字符串 -> proto 枚举
-    _SCHEDULER_TO_PROTO = {
-        "cosine": config_pb2.LR_SCHEDULER_COSINE,
-        "warm_restart": config_pb2.LR_SCHEDULER_WARM_RESTART,
-        "none": config_pb2.LR_SCHEDULER_NONE,
-    }
-
     @staticmethod
     def parse(argv: list[str]) -> argparse.Namespace:
-        p = argparse.ArgumentParser(description="Train a Transformer on CIFAR-10")
-        p.add_argument("--config", type=str, default=None, help="ModelConfig JSON path")
+        p = argparse.ArgumentParser(
+            description="Train a Transformer on CIFAR-10 from cfg/*.json"
+        )
+        p.add_argument(
+            "--model-config", type=str, required=True,
+            help="ModelConfig JSON（如 cfg/exp008-model.json）",
+        )
+        p.add_argument(
+            "--train-config", type=str, required=True,
+            help="TrainConfig JSON（如 cfg/exp008-train.json）",
+        )
         p.add_argument("--data-dir", type=str, default=str(ROOT / "data"))
-        p.add_argument("--epochs", type=int, default=None)
-        p.add_argument("--batch-size", type=int, default=None)
-        p.add_argument("--lr", type=float, default=None)
-        p.add_argument("--device", type=str, default=None)
-        p.add_argument("--output-dir", type=str, default=None)
-        p.add_argument("--backend", choices=("sdpa", "naive"), default="sdpa",
-                       help="sdpa=fused flash attention; naive=explicit matrix")
-        p.add_argument("--scheduler", choices=("cosine", "warm_restart", "none"),
-                       default="cosine",
-                       help="cosine=单次余弦衰减（默认）; warm_restart=周期重启")
-        p.add_argument("--restart-epochs", type=int, default=10,
-                       help="warm_restart 的周期（epoch）")
         p.add_argument("--no-compile", action="store_true", help="关闭 torch.compile")
         return p.parse_args(argv)
 
@@ -649,31 +758,15 @@ def main(argv: list[str]) -> int:
     args = ArgumentParser.parse(argv)
     setup_logger(level="INFO")
 
-    model_cfg = ModelConfigBuilder.build()
-    if args.config:
-        model_cfg = load_json(args.config)
-
-    train_cfg = TrainConfigBuilder.build(
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        lr=args.lr,
-        device=args.device,
-        output_dir=args.output_dir,
-        lr_scheduler=ArgumentParser._SCHEDULER_TO_PROTO[args.scheduler],
-        lr_period_epochs=args.restart_epochs,
-    )
-
-    errors = check_model_cfg(model_cfg)
-    if errors:
-        logger.error("invalid model config:\n  - {}", "\n  - ".join(errors))
-        return 1
+    model_cfg = ConfigLoader.load_model(args.model_config)
+    train_cfg = ConfigLoader.load_train(args.train_config)
+    logger.info("model config: {}", args.model_config)
+    logger.info("train config: {}", args.train_config)
 
     trainer = Trainer(
         model_cfg,
         train_cfg,
         Path(args.data_dir),
-        attention_backend=args.backend,
-
         compile_model=not args.no_compile,
     )
     trainer.fit()

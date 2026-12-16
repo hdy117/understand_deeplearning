@@ -59,12 +59,45 @@ def sinusoidal_encoding(n_token: int, d_model: int) -> torch.Tensor:
 class ConvPatchStem(nn.Module):
     """用 Conv2d 完成 patch 切分 + 投影。
 
-    Conv2d(in=3, out=d_model, kernel=p, stride=p) 的非重叠卷积。
-    [B, 3, H, W] -> [B, d_model, H/p, W/p] -> flatten(N) -> [B, N, d_model]
+    默认模式（``cct=False``）：
+        Conv2d(in=3, out=d_model, kernel=p, stride=p) 的非重叠卷积。
+        [B, 3, H, W] -> [B, d_model, H/p, W/p] -> flatten(N) -> [B, N, d_model]
+
+    CCT 风格模式（``cct=True``，参考 CCT-7/3x1 的 tokenizer）：
+        Conv2d(in=3, out=d_model, kernel=3, stride=1, padding=1)
+        → BatchNorm2d → ReLU
+        → MaxPool2d(kernel=3, stride=2, padding=1)
+        [B, 3, 32, 32] -> [B, d_model, 16, 16] -> flatten(N) -> [B, 256, d_model]
+        总 stride 固定为 2；token 数 = (image_size // 2) ** 2。
+
+    ``use_batchnorm=True`` 时在卷积后、flatten 前接 BatchNorm2d（默认模式）；
+    CCT 模式始终带 BN（CCT 本身没有，这里按实验要求保留）。
     """
 
-    def __init__(self, in_channels: int, d_model: int, patch_size: int) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        d_model: int,
+        patch_size: int,
+        use_batchnorm: bool = False,
+        cct: bool = False,
+    ) -> None:
         super().__init__()
+        self.cct = cct
+        if cct:
+            self.conv = nn.Conv2d(
+                in_channels,
+                d_model,
+                kernel_size=3,
+                stride=1,
+                padding=1,
+                bias=True,
+            )
+            self.norm = nn.BatchNorm2d(d_model)
+            self.act = nn.ReLU()
+            self.pool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+            return
+
         self.proj = nn.Conv2d(
             in_channels,
             d_model,
@@ -72,10 +105,32 @@ class ConvPatchStem(nn.Module):
             stride=patch_size,
             bias=True,
         )
+        self.norm = nn.BatchNorm2d(d_model) if use_batchnorm else None
 
     def forward(self, image: torch.Tensor) -> torch.Tensor:
         # [B, 3, H, W] -> [B, d_model, g, g] -> [B, g*g, d_model]
-        return self.proj(image).flatten(2).transpose(1, 2)
+        if self.cct:
+            x = self.conv(image)
+            x = self.norm(x)
+            x = self.act(x)
+            x = self.pool(x)
+            return x.flatten(2).transpose(1, 2)
+
+        x = self.proj(image)
+        if self.norm is not None:
+            x = self.norm(x)
+        return x.flatten(2).transpose(1, 2)
+
+    @staticmethod
+    def token_count(image_size: int, patch_size: int, cct: bool) -> int:
+        """token 数：CCT 模式为 (image_size//2)^2，否则为 (image_size//patch_size)^2。"""
+        if cct:
+            # conv(k3,s1,p1) 保持尺寸，maxpool(k3,s2,p1) 减半
+            side = (image_size + 2 * 1 - 3) // 1 + 1
+            side = (side + 2 * 1 - 3) // 2 + 1
+            return side * side
+        grid = image_size // patch_size
+        return grid * grid
 
 
 class ImageClassifier(nn.Module):
@@ -115,12 +170,20 @@ class ImageClassifier(nn.Module):
         self._grad_ckpt_active = False
 
         d_model = model_config.d_model
-        grid = image_size // patch_size
-        self.grid = grid
-        self.n_token = grid * grid
+        self.stem_cct = bool(model_config.stem_cct)
+        self.n_token = ConvPatchStem.token_count(
+            image_size, patch_size, self.stem_cct
+        )
+        self.grid = int(round(self.n_token ** 0.5))
 
         # --- patch embedding：全部在模型内部完成 ---
-        self.patch_stem = ConvPatchStem(in_channels, d_model, patch_size)
+        self.patch_stem = ConvPatchStem(
+            in_channels,
+            d_model,
+            patch_size,
+            use_batchnorm=bool(model_config.stem_batchnorm),
+            cct=self.stem_cct,
+        )
 
         # --- 位置编码 ---
         if (
@@ -158,6 +221,10 @@ class ImageClassifier(nn.Module):
         )
 
         # --- 输出头 ---
+        # 池化：默认 mean pool；use_seq_pool 时用 CCT 的 SeqPool（可学习加权）
+        self.use_seq_pool = bool(model_config.use_seq_pool)
+        if self.use_seq_pool:
+            self.seq_pool = nn.Linear(d_model, 1)
         self.head_norm = nn.LayerNorm(d_model, eps=model_config.norm_eps or 1e-5)
         self.head = nn.Linear(d_model, n_class)
 
@@ -196,9 +263,17 @@ class ImageClassifier(nn.Module):
             else:
                 x = block(x)
 
-        x = x.mean(dim=1)  # [B, d_model]
+        x = x.mean(dim=1) if not self.use_seq_pool else self._seq_pool(x)
         x = self.head_norm(x)
         return self.head(x)  # [B, n_class]
+
+    def _seq_pool(self, x: torch.Tensor) -> torch.Tensor:
+        """CCT 的 SeqPool：每个 token 打一个分数，softmax 后加权求和。
+
+        ``x``: [B, N, d] -> [B, d]
+        """
+        weights = torch.softmax(self.seq_pool(x), dim=1)  # [B, N, 1]
+        return (weights * x).sum(dim=1)
 
 
 def build_classifier(
@@ -206,15 +281,19 @@ def build_classifier(
     n_class: int,
     device: str | torch.device = "cuda",
     *,
-    patch_size: int = 2,
-    image_size: int = 32,
     attention_backend: str = "sdpa",
     gradient_checkpointing: bool | None = None,
 ) -> ImageClassifier:
-    """构造并按配置校验后搬到 device。"""
+    """构造并按配置校验后搬到 device。
+
+    patch_size / image_size 也来自 ModelConfig（0 表示默认 2 / 32），
+    这样所有实验差异都能写进 cfg/*.json，不在代码里硬编码。
+    """
     errors = check_model_cfg(model_config)
     if errors:
         raise ValueError("invalid ModelConfig:\n  - " + "\n  - ".join(errors))
+    patch_size = model_config.patch_size or 2
+    image_size = model_config.image_size or 32
     return ImageClassifier(
         model_config,
         n_class=n_class,

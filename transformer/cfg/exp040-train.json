@@ -1,0 +1,23 @@
+{
+  "optimizer": "ADAMW",
+  "lr": 0.0005,
+  "weight_decay": 0.05,
+  "momentum": 0.9,
+  "grad_clip_norm": 1.0,
+  "batch_size": 256,
+  "epochs": 240,
+  "warmup_steps": 1950,
+  "seed": "42",
+  "device": "cuda",
+  "output_dir": "experiments/exp040-9layer-d192-h6-bn-stem-cosine240",
+  "lr_scheduler": "LR_SCHEDULER_COSINE",
+  "lr_period_epochs": 20,
+  "lr_eta_min": 1e-05,
+  "lr_t_mult": 1,
+  "use_randaugment": true,
+  "use_mixup_cutmix": true,
+  "mixup_alpha": 0.8,
+  "cutmix_alpha": 1.0,
+  "mix_prob": 0.5,
+  "label_smoothing": 0.1
+}

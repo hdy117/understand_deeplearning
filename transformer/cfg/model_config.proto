@@ -93,6 +93,15 @@ message ModelConfig {
   // ---------------- 正则与运行时 ----------------
   bool gradient_checkpointing = 22;  // 用重算换显存；默认关闭
   bool use_flash_attention = 23;     // 有 CUDA 时走 fused kernel；默认关闭
+
+  // ---------------- 图像输入 ----------------
+  int32 patch_size = 24;  // Conv2d stem 的 kernel/stride；0 表示 2
+  int32 image_size = 25;  // 输入图像边长；0 表示 32
+  bool stem_batchnorm = 26;  // Conv patch stem 后接 BatchNorm2d；默认关闭
+  reserved 27, 28;           // 曾用于残差/多段 stem 实验；结论：单层 Conv+BN 最优，代码已移除
+  reserved "stem_residual", "stem_conv_layers";
+  bool stem_cct = 29;        // CCT 风格 tokenizer：Conv(k3,s1,p1)→BN→ReLU→MaxPool(k3,s2,p1)
+  bool use_seq_pool = 30;    // 可学习池化（CCT SeqPool）：Linear(d→1)+softmax 加权求和；默认 mean pool
 }
 
 // 学习率调度器。
@@ -117,6 +126,23 @@ message TrainConfig {
 
   // ---------------- 学习率调度 ----------------
   LRSchedulerType lr_scheduler = 12;   // 默认 LR_SCHEDULER_COSINE
-  int32 lr_period_epochs = 13;         // warm_restart 的周期；0 表示 10
+  int32 lr_period_epochs = 13;         // warm_restart 的首个周期；0 表示 10
   float lr_eta_min = 14;               // 衰减下限；0 表示 1e-6
+  int32 lr_t_mult = 15;                // warm_restart 的周期倍增；0 表示 1（恒定周期）
+
+  // ---------------- 数据增强 ----------------
+  bool use_randaugment = 16;   // 训练集加 RandAugment(num_ops=2, magnitude=9)
+  bool use_mixup_cutmix = 17;  // 每个 batch 以 mix_prob 概率做 MixUp/CutMix
+  float mixup_alpha = 18;      // MixUp 的 Beta 参数；0 表示 0.8
+  float cutmix_alpha = 19;     // CutMix 的 Beta 参数；0 表示 1.0
+  float mix_prob = 20;         // 应用 MixUp/CutMix 的概率；0 表示 0.5
+
+  // ---------------- 损失 ----------------
+  float label_smoothing = 21;  // 交叉熵的 label smoothing ε；0 表示关闭
+
+  // ---------------- 正则调度 ----------------
+  int32 mixup_off_epoch = 22;  // 从该 epoch 起关闭 MixUp/CutMix；0 表示全程开启
+
+  // ---------------- 数据归一化 ----------------
+  bool use_cifar_norm = 23;    // 用 CIFAR-10 mean/std 归一化输入；默认关闭（保持旧实验口径）
 }

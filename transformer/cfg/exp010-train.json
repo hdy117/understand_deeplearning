@@ -1,0 +1,17 @@
+{
+  "optimizer": "ADAMW",
+  "lr": 0.0003,
+  "weight_decay": 0.05,
+  "momentum": 0.9,
+  "grad_clip_norm": 1.0,
+  "batch_size": 256,
+  "epochs": 40,
+  "seed": "42",
+  "device": "cuda",
+  "output_dir": "experiments/exp010-d384-patch4-warmrestart",
+  "lr_scheduler": "LR_SCHEDULER_WARM_RESTART",
+  "lr_period_epochs": 10,
+  "lr_eta_min": 1e-06,
+  "lr_t_mult": 1,
+  "warmup_steps": 0
+}
