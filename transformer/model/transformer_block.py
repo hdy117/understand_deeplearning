@@ -92,7 +92,9 @@ class TransformerBlock(nn.Module):
         )
 
         # output projection: 把各 head 拼回后做一次线性混合，再送进 residual
-        self.out_proj = nn.Linear(in_features=self.d_model, out_features=self.d_model)
+        self.attention_out_proj = nn.Linear(
+            in_features=self.d_model, out_features=self.d_model
+        )
 
         # activation function
         self.activation_func = self.create_activation_func(self.activation_func_type)
@@ -205,13 +207,15 @@ class TransformerBlock(nn.Module):
         h = h.view(*lead_dim, self.n_head, n_token, self.d_h_model)
         # output, [..., n_token, n_head, d_h_model]
         h = h.transpose(-3, -2)
+        h = h.reshape(*lead_dim, n_token, self.d_model)
         # concat heads: [..., n_token, d_model]，再过 out_proj 做跨 head 混合
-        h = self.out_proj(h.reshape(*lead_dim, n_token, self.d_model))
+        h: torch.Tensor = self.attention_out_proj(h)
         # output [..., n_token, d_model] with residual
         h = x + h
 
         # ffn with residual
-        out: torch.Tensor = h + self.ffn.forward(self.norm_func_h(h))
+        h_norm = self.norm_func_h(h)
+        out: torch.Tensor = h + self.ffn.forward(h_norm)
 
         return out
 

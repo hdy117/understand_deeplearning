@@ -72,7 +72,7 @@ class TransformerBlockFlash(nn.Module):
             )
 
         # q in each group
-        self.n_q_per_group: int = self.n_head // self.n_kv_head
+        # self.n_q_per_group: int = self.n_head // self.n_kv_head
 
         # check
         if self.n_head % self.n_kv_head != 0:
@@ -96,7 +96,7 @@ class TransformerBlockFlash(nn.Module):
         )
 
         # output projection: 把各 head 拼回后做一次线性混合，再送进 residual
-        self.out_proj = nn.Linear(
+        self.attention_out_proj = nn.Linear(
             in_features=self.d_model, out_features=self.d_model
         )
 
@@ -151,13 +151,6 @@ class TransformerBlockFlash(nn.Module):
         k = k.view(*lead_dim, n_token, self.n_kv_head, self.d_h_model).transpose(-3, -2)
         v = v.view(*lead_dim, n_token, self.n_kv_head, self.d_h_model).transpose(-3, -2)
 
-        # unsequeeze
-        q = q.reshape(
-            *lead_dim, self.n_kv_head, self.n_q_per_group, n_token, self.d_h_model
-        )
-        k = k.reshape(*lead_dim, self.n_kv_head, 1, n_token, self.d_h_model)
-        v = v.reshape(*lead_dim, self.n_kv_head, 1, n_token, self.d_h_model)
-
         return q, k, v
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -178,16 +171,8 @@ class TransformerBlockFlash(nn.Module):
         # norm
         x_norm = self.norm_func_x(x)
 
-        # qkv projection
-        # q:[..., n_kv_head, n_q_per_group, n_token, d_h_model]
-        # k:[..., n_kv_head, 1, n_token, d_h_model]
-        # v:[..., n_kv_head, 1, n_token, d_h_model]
+        # qkv projection, [..., n_head/n_kv_head,  n_token, d_h_model]
         q, k, v = self.qkv_proj(x_norm)
-
-        # SDPA 要求 [..., H, T, D_h]；把 (n_kv_head, n_q_per_group) 两维合并
-        q = q.reshape(*lead_dim, self.n_head, n_token, self.d_h_model)
-        k = k.reshape(*lead_dim, self.n_kv_head, n_token, self.d_h_model)
-        v = v.reshape(*lead_dim, self.n_kv_head, n_token, self.d_h_model)
 
         # fused attention：不再显式物化 [B,H,T,T] 的 attention 矩阵
         # - is_causal 与 base 版 triu(diagonal=1) 的掩码约定一致
@@ -204,14 +189,16 @@ class TransformerBlockFlash(nn.Module):
         )
         # [..., n_head, n_token, d_h_model] -> [..., n_token, n_head, d_h_model]
         h = h.transpose(-3, -2)
+        h = h.reshape(*lead_dim, n_token, self.d_model)
 
         # concat heads: [..., n_token, d_model]，再过 out_proj 做跨 head 混合
-        h = self.out_proj(h.reshape(*lead_dim, n_token, self.d_model))
+        h: torch.Tensor = self.attention_out_proj(h)
         # output [..., n_token, d_model] with residual
         h = x + h
 
         # ffn with residual
-        out: torch.Tensor = h + self.ffn.forward(self.norm_func_h(h))
+        h_norm = self.norm_func_h(h)
+        out: torch.Tensor = h + self.ffn.forward(h_norm)
 
         return out
 
